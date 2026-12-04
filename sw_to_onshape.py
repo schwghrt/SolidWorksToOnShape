@@ -6,7 +6,7 @@ Uploads the file through the Onshape REST API translation endpoint, waits for
 Onshape to translate it into a Part Studio, and prints a link to the result.
 
 Credentials come from environment variables (create keys at
-https://dev-portal.onshape.com/keys):
+https://cad.onshape.com/user/developer):
 
     ONSHAPE_ACCESS_KEY
     ONSHAPE_SECRET_KEY
@@ -143,7 +143,7 @@ def main(argv=None) -> int:
 
     access, secret = os.environ.get("ONSHAPE_ACCESS_KEY"), os.environ.get("ONSHAPE_SECRET_KEY")
     if not access or not secret:
-        print("Error: set ONSHAPE_ACCESS_KEY and ONSHAPE_SECRET_KEY (from https://dev-portal.onshape.com/keys).",
+        print("Error: set ONSHAPE_ACCESS_KEY and ONSHAPE_SECRET_KEY (from https://cad.onshape.com/user/developer).",
               file=sys.stderr)
         return 2
 

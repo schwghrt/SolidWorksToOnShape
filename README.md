@@ -4,7 +4,7 @@
 
 ## Setup
 1. Python 3.9+ and `pip install -r requirements.txt`
-2. Create an API key pair at https://dev-portal.onshape.com/keys (needs read + write scope).
+2. Create an API key pair at https://cad.onshape.com/user/developer (needs read + write scope).
 3. Set them in your shell:
    - macOS/Linux: `export ONSHAPE_ACCESS_KEY=...` and `export ONSHAPE_SECRET_KEY=...`
    - Windows PowerShell: `$env:ONSHAPE_ACCESS_KEY="..."` and `$env:ONSHAPE_SECRET_KEY="..."`
