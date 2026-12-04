@@ -1,0 +1,578 @@
+#!/usr/bin/env python3
+"""
+onshape_rebuild.py - Rebuild a SolidWorks feature tree as native Onshape features.
+
+Reads the JSON written by sw_extract.py and adds each plane, sketch, extrude
+and revolve to an Onshape Part Studio in the same order and with the same
+names. At the end it compares Onshape's volume and surface area with the
+numbers SolidWorks reported, and writes a report of anything it skipped.
+
+Orientation: SolidWorks is Y-up and Onshape is Z-up, so the part is rotated
+so that SolidWorks' Front/Top/Right planes land on Onshape's Front/Top/Right.
+
+Usage:
+    python onshape_rebuild.py bracket.features.json                 # new document
+    python onshape_rebuild.py bracket.features.json --document-url "<Onshape URL>"
+    python onshape_rebuild.py bracket.features.json --dry-run       # no API calls; writes the feature JSON
+    python onshape_rebuild.py --dump-features "<Onshape Part Studio URL>"   # print a Part Studio's features
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from pathlib import Path
+
+from onshape_api import DOC_URL_RE, OnshapeError, client_from_env
+
+TOL = 1e-9          # meters, for matching points
+ANG_TOL = 1e-7      # for unit-vector comparisons
+
+# ----------------------------------------------------------------------------- vector math
+
+Vec = list
+
+
+def sub(a, b): return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+def dot(a, b): return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+def cross(a, b): return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+def scale(a, s): return [a[0] * s, a[1] * s, a[2] * s]
+def norm(a): return math.sqrt(dot(a, a))
+def unit(a): n = norm(a) or 1.0; return scale(a, 1 / n)  # noqa: E702
+
+
+def sw_to_onshape(p: Vec) -> Vec:
+    """SolidWorks (Y-up) -> Onshape (Z-up): Front->Front, Top->Top, Right->Right."""
+    return [p[0], -p[2], p[1]]
+
+
+DEFAULT_PLANES = {  # Onshape default plane frames
+    "Top":   {"origin": [0, 0, 0], "normal": [0, 0, 1], "x": [1, 0, 0]},
+    "Front": {"origin": [0, 0, 0], "normal": [0, -1, 0], "x": [1, 0, 0]},
+    "Right": {"origin": [0, 0, 0], "normal": [1, 0, 0], "x": [0, 1, 0]},
+}
+
+
+def coplanar(origin, normal, frame) -> bool:
+    return abs(abs(dot(normal, frame["normal"])) - 1) < ANG_TOL and abs(dot(sub(origin, frame["origin"]), frame["normal"])) < 1e-8
+
+
+class Frame:
+    """A sketch plane as Onshape defines it; converts model points to sketch 2D."""
+
+    def __init__(self, origin, normal, x):
+        self.origin, self.normal, self.x = origin, unit(normal), unit(x)
+        self.y = cross(self.normal, self.x)
+
+    def uv(self, p):
+        d = sub(p, self.origin)
+        return dot(d, self.x), dot(d, self.y)
+
+
+# ----------------------------------------------------------------------------- feature JSON
+
+def q_ids(param_id, ids):
+    return {"btType": "BTMParameterQueryList-148", "parameterId": param_id,
+            "queries": [{"btType": "BTMIndividualQuery-138", "deterministicIds": list(ids)}]}
+
+
+def p_enum(param_id, enum_name, value):
+    return {"btType": "BTMParameterEnum-145", "parameterId": param_id, "enumName": enum_name, "value": value}
+
+
+def p_bool(param_id, value):
+    return {"btType": "BTMParameterBoolean-144", "parameterId": param_id, "value": bool(value)}
+
+
+def p_qty(param_id, expression):
+    return {"btType": "BTMParameterQuantity-147", "parameterId": param_id, "expression": expression}
+
+
+def mm(meters: float) -> str:
+    return f"{round(meters * 1000, 6):g} mm"
+
+
+def deg(radians: float) -> str:
+    return f"{round(math.degrees(radians), 6):g} deg"
+
+
+def sketch_entities(sk: dict, frame: Frame, sw_normal: Vec):
+    """Build Onshape sketch entities + coincident/horizontal/vertical constraints."""
+    entities, constraints, points = [], [], []   # points: (u, v, "id.start")
+    flipped = dot(sw_normal, frame.normal) < 0   # arcs turn the other way if the plane normal flipped
+    n = {"line": 0, "arc": 0, "circle": 0, "point": 0}
+
+    def next_id(kind):
+        n[kind] += 1
+        return f"{kind}{n[kind]}"
+
+    for e in sk["entities"]:
+        kind = e["type"]
+        if kind == "line":
+            eid = next_id("line")
+            (x0, y0), (x1, y1) = frame.uv(e["start"]), frame.uv(e["end"])
+            length = math.hypot(x1 - x0, y1 - y0)
+            if length < TOL:
+                continue
+            entities.append({
+                "btType": "BTMSketchCurveSegment-155", "entityId": eid, "isConstruction": e.get("construction", False),
+                "startPointId": f"{eid}.start", "endPointId": f"{eid}.end", "startParam": 0.0, "endParam": length,
+                "geometry": {"btType": "BTCurveGeometryLine-117", "pntX": x0, "pntY": y0,
+                             "dirX": (x1 - x0) / length, "dirY": (y1 - y0) / length},
+            })
+            points += [(x0, y0, f"{eid}.start"), (x1, y1, f"{eid}.end")]
+            if abs(y1 - y0) < TOL:
+                constraints.append(("HORIZONTAL", eid))
+            elif abs(x1 - x0) < TOL:
+                constraints.append(("VERTICAL", eid))
+        elif kind == "circle":
+            eid = next_id("circle")
+            cx, cy = frame.uv(e["center"])
+            entities.append({
+                "btType": "BTMSketchCurve-4", "entityId": eid, "centerId": f"{eid}.center",
+                "isConstruction": e.get("construction", False),
+                "geometry": {"btType": "BTCurveGeometryCircle-115", "radius": e["radius"], "xCenter": cx,
+                             "yCenter": cy, "xDir": 1.0, "yDir": 0.0, "clockwise": False},
+            })
+            points.append((cx, cy, f"{eid}.center"))
+        elif kind == "arc":
+            eid = next_id("arc")
+            cx, cy = frame.uv(e["center"])
+            s, t = frame.uv(e["start"]), frame.uv(e["end"])
+            ccw = e["ccw"] != flipped
+            if not ccw:                      # store every arc counterclockwise
+                s, t = t, s
+            a0 = math.atan2(s[1] - cy, s[0] - cx)
+            a1 = math.atan2(t[1] - cy, t[0] - cx)
+            while a1 <= a0:
+                a1 += 2 * math.pi
+            start_id, end_id = (f"{eid}.start", f"{eid}.end")
+            entities.append({
+                "btType": "BTMSketchCurveSegment-155", "entityId": eid, "isConstruction": e.get("construction", False),
+                "startPointId": start_id, "endPointId": end_id, "centerId": f"{eid}.center",
+                "startParam": a0, "endParam": a1,
+                "geometry": {"btType": "BTCurveGeometryCircle-115", "radius": e["radius"], "xCenter": cx,
+                             "yCenter": cy, "xDir": 1.0, "yDir": 0.0, "clockwise": False},
+            })
+            points += [(s[0], s[1], start_id), (t[0], t[1], end_id), (cx, cy, f"{eid}.center")]
+        elif kind == "point":
+            eid = next_id("point")
+            x, y = frame.uv(e["at"])
+            entities.append({"btType": "BTMSketchPoint-158", "entityId": eid, "isUserPoint": True, "x": x, "y": y})
+            points.append((x, y, eid))
+
+    # Coincident constraints wherever end points meet.
+    groups: list[list] = []
+    for x, y, pid in points:
+        for g in groups:
+            if math.hypot(g[0][0] - x, g[0][1] - y) < 1e-8:
+                g.append((x, y, pid))
+                break
+        else:
+            groups.append([(x, y, pid)])
+    out_constraints = []
+    k = 0
+    for g in groups:
+        for a, b in zip(g, g[1:]):
+            k += 1
+            out_constraints.append({
+                "btType": "BTMSketchConstraint-2", "constraintType": "COINCIDENT", "entityId": f"coincident{k}",
+                "parameters": [{"btType": "BTMParameterString-149", "parameterId": "localFirst", "value": a[2]},
+                               {"btType": "BTMParameterString-149", "parameterId": "localSecond", "value": b[2]}],
+            })
+    for ctype, eid in constraints:
+        k += 1
+        out_constraints.append({
+            "btType": "BTMSketchConstraint-2", "constraintType": ctype, "entityId": f"{ctype.lower()}{k}",
+            "parameters": [{"btType": "BTMParameterString-149", "parameterId": "localFirst", "value": eid}],
+        })
+    return entities, out_constraints
+
+
+# ----------------------------------------------------------------------------- FeatureScript snippets
+
+def fs_vec(v):
+    return "vector(" + ", ".join(repr(float(c)) for c in v) + ")"
+
+
+def fs_find_plane(origin, normal, plane_feature_ids):
+    extra = "".join(f'cands = append(cands, qCreatedBy(makeId("{fid}"), EntityType.FACE));\n'
+                    for fid in plane_feature_ids)
+    return f"""function(context is Context, queries is map)
+{{
+    var n = {fs_vec(normal)};
+    var o = {fs_vec(origin)} * meter;
+    var cands = [qCreatedBy(makeId("Top"), EntityType.FACE), qCreatedBy(makeId("Front"), EntityType.FACE),
+                 qCreatedBy(makeId("Right"), EntityType.FACE)];
+    {extra}
+    cands = append(cands, qGeometry(qEverything(EntityType.FACE), GeometryType.PLANE));
+    for (var c in cands)
+    {{
+        for (var f in evaluateQuery(context, c))
+        {{
+            var pl = evPlane(context, {{ "face" : f }});
+            if (abs(abs(dot(pl.normal, n)) - 1) < 1e-7 && abs(dot(o - pl.origin, pl.normal)) < 1e-8 * meter)
+            {{
+                return {{ "id" : transientQueriesToStrings(f),
+                         "origin" : [pl.origin[0] / meter, pl.origin[1] / meter, pl.origin[2] / meter],
+                         "normal" : [pl.normal[0], pl.normal[1], pl.normal[2]],
+                         "x" : [pl.x[0], pl.x[1], pl.x[2]] }};
+            }}
+        }}
+    }}
+    return undefined;
+}}"""
+
+
+def fs_sketch_regions(feature_id):
+    return f"""function(context is Context, queries is map)
+{{
+    return transientQueriesToStrings(evaluateQuery(context, qSketchRegion(makeId("{feature_id}"), true)));
+}}"""
+
+
+def fs_sketch_edge(feature_id, entity_id):
+    return f"""function(context is Context, queries is map)
+{{
+    return transientQueriesToStrings(evaluateQuery(context, sketchEntityQuery(makeId("{feature_id}"), EntityType.EDGE, "{entity_id}")));
+}}"""
+
+
+# ----------------------------------------------------------------------------- backends
+
+class LiveBackend:
+    def __init__(self, client, did, wid, eid):
+        self.c, self.did, self.wid, self.eid = client, did, wid, eid
+
+    def add(self, feature):
+        r = self.c.add_feature(self.did, self.wid, self.eid, feature)
+        status = (r.get("featureState") or {}).get("featureStatus", "OK")
+        return r["feature"]["featureId"], status
+
+    def fs(self, script):
+        return self.c.eval_featurescript(self.did, self.wid, self.eid, script)
+
+
+class DryRunBackend:
+    """No network: records the features and fakes the lookups Onshape would answer."""
+
+    def __init__(self):
+        self.features, self.n = [], 0
+
+    def add(self, feature):
+        self.n += 1
+        fid = f"F{self.n}"
+        self.features.append({"featureId": fid, **feature})
+        return fid, "DRY_RUN"
+
+    def fs(self, script):
+        if "evPlane" in script:
+            return "PLANE"   # handled by caller in dry-run
+        if "qSketchRegion" in script:
+            return ["REGIONS"]
+        return ["EDGE"]
+
+
+# ----------------------------------------------------------------------------- rebuild
+
+class Rebuilder:
+    def __init__(self, backend, dry_run=False):
+        self.b, self.dry = backend, dry_run
+        self.sketches = {}        # SW name -> {"featureId", "entities", "frame", "lines"}
+        self.plane_fids = []      # Onshape feature ids of planes we created
+        self.local_planes = {}    # name -> frame dict (for dry-run lookup)
+        self.has_body = False
+        self.log, self.problems = [], []
+
+    def note(self, msg):
+        self.problems.append(msg)
+        print(f"  ! {msg}")
+
+    # planes -------------------------------------------------------------
+    def find_plane(self, origin, normal):
+        if self.dry:
+            for name, fr in list(DEFAULT_PLANES.items()) + list(self.local_planes.items()):
+                if coplanar(origin, normal, fr):
+                    return {"id": f"<{name}>", **fr}
+            return {"id": "<face>", "origin": origin, "normal": normal, "x": perpendicular(normal)}
+        return self.b.fs(fs_find_plane(origin, normal, self.plane_fids))
+
+    def do_plane(self, it):
+        origin, normal = sw_to_onshape(it["origin"]), unit(sw_to_onshape(it["normal"]))
+        for fr in DEFAULT_PLANES.values():
+            if coplanar(origin, normal, fr):
+                return  # SolidWorks' own Front/Top/Right: Onshape already has them
+        for name, fr in DEFAULT_PLANES.items():
+            if abs(abs(dot(normal, fr["normal"])) - 1) < ANG_TOL:
+                offset = dot(origin, fr["normal"])
+                base = self.find_plane(fr["origin"], fr["normal"])
+                feat = {"btType": "BTMFeature-134", "featureType": "cPlane", "name": it["name"], "parameters": [
+                    q_ids("entities", [base["id"]]),
+                    p_enum("cplaneType", "CPlaneType", "OFFSET"),
+                    p_qty("offset", mm(abs(offset))),
+                    p_bool("oppositeDirection", offset < 0),
+                ]}
+                fid, status = self.b.add(feat)
+                self.plane_fids.append(fid)
+                self.local_planes[it["name"]] = {"origin": origin, "normal": fr["normal"], "x": fr["x"]}
+                self.log.append((it["name"], "plane", status))
+                return
+        self.note(f"Plane '{it['name']}' isn't parallel to Front, Top or Right; stage 1 can't rebuild it")
+
+    # sketches -----------------------------------------------------------
+    def do_sketch(self, it):
+        pl = it["plane"]
+        origin, normal = sw_to_onshape(pl["origin"]), unit(sw_to_onshape(pl["normal"]))
+        found = self.find_plane(origin, normal)
+        if not found:
+            self.note(f"Sketch '{it['name']}': no matching plane or face in Onshape, skipped")
+            return
+        frame = Frame(found["origin"], found["normal"], found["x"])
+        model_entities = [{**e, **{k: sw_to_onshape(e[k]) for k in ("start", "end", "center", "at") if k in e}}
+                          for e in it["entities"]]
+        entities, constraints = sketch_entities({"entities": model_entities}, frame, normal)
+        feat = {"btType": "BTMSketch-151", "featureType": "newSketch", "name": it["name"],
+                "parameters": [q_ids("sketchPlane", [found["id"]])],
+                "entities": entities, "constraints": constraints}
+        fid, status = self.b.add(feat)
+        lines = []
+        for src, ent in zip([e for e in model_entities if e["type"] == "line"],
+                            [e for e in entities if e["entityId"].startswith("line")]):
+            lines.append((src["start"], src["end"], ent["entityId"]))
+        self.sketches[it["name"]] = {"featureId": fid, "frame": frame, "swNormal": normal, "lines": lines}
+        self.log.append((it["name"], "sketch", status))
+        for s in it.get("skipped", []):
+            self.note(f"Sketch '{it['name']}': {s} not supported yet")
+
+    def regions(self, sk):
+        ids = self.b.fs(fs_sketch_regions(sk["featureId"]))
+        return ids if isinstance(ids, list) else [ids]
+
+    def operation(self, it):
+        if it["operation"] == "REMOVE":
+            return "REMOVE"
+        if not self.has_body or not it.get("merge", True):
+            self.has_body = True
+            return "NEW"
+        return "ADD"
+
+    # extrude ------------------------------------------------------------
+    def do_extrude(self, it):
+        sk = self.sketches.get(it.get("sketch"))
+        if not sk:
+            self.note(f"Extrude '{it['name']}': its sketch wasn't rebuilt, skipped")
+            return
+        d1 = it["dir1"]
+        supported = {"BLIND", "THROUGH_ALL", "UP_TO_NEXT", "MID_PLANE", "THROUGH_ALL_BOTH"}
+        if d1["end"] not in supported or (it.get("bothDirections") and it["dir2"]["end"] not in supported):
+            self.note(f"Extrude '{it['name']}': end condition {d1['end']} needs a face/vertex reference "
+                      f"(stage 2), skipped")
+            return
+        # SolidWorks: bosses go along the sketch normal, cuts go against it; Reverse flips either.
+        direction = scale(sk["swNormal"], -1 if it["operation"] == "REMOVE" else 1)
+        if it.get("reverse"):
+            direction = scale(direction, -1)
+        opposite = dot(direction, sk["frame"].normal) < 0
+
+        params = [
+            p_enum("bodyType", "ExtendedToolBodyType", "SOLID"),
+            p_enum("operationType", "NewBodyOperationType", self.operation(it)),
+            q_ids("entities", self.regions(sk)),
+            p_bool("oppositeDirection", opposite),
+        ]
+        end = d1["end"]
+        if end == "MID_PLANE":
+            params += [p_enum("endBound", "BoundingType", "BLIND"), p_qty("depth", mm(d1["depth"])),
+                       p_bool("symmetric", True)]
+        elif end in ("THROUGH_ALL", "THROUGH_ALL_BOTH"):
+            params.append(p_enum("endBound", "BoundingType", "THROUGH_ALL"))
+        else:
+            params += [p_enum("endBound", "BoundingType", end), p_qty("depth", mm(d1["depth"]))]
+        if end == "THROUGH_ALL_BOTH":
+            params += [p_bool("hasSecondDirection", True),
+                       p_enum("secondDirectionBound", "SecondDirectionBoundingType", "THROUGH_ALL")]
+        elif it.get("bothDirections") and end != "MID_PLANE":
+            d2 = it["dir2"]
+            params += [p_bool("hasSecondDirection", True),
+                       p_enum("secondDirectionBound", "SecondDirectionBoundingType",
+                              "THROUGH_ALL" if d2["end"].startswith("THROUGH_ALL") else d2["end"])]
+            if d2["end"] not in ("THROUGH_ALL", "THROUGH_ALL_BOTH"):
+                params.append(p_qty("secondDirectionDepth", mm(d2["depth"])))
+        if "draftAngle" in d1:
+            params += [p_bool("hasDraft", True), p_qty("draftAngle", deg(d1["draftAngle"])),
+                       p_bool("draftPullDirection", d1.get("draftOutward", False))]
+        if it.get("flipSideToCut"):
+            self.note(f"Extrude '{it['name']}': 'flip side to cut' isn't supported, cut uses the inside")
+
+        fid, status = self.b.add({"btType": "BTMFeature-134", "featureType": "extrude",
+                                  "name": it["name"], "parameters": params})
+        self.log.append((it["name"], "extrude", status))
+
+    # revolve ------------------------------------------------------------
+    def do_revolve(self, it):
+        sk = self.sketches.get(it.get("sketch"))
+        if not sk:
+            self.note(f"Revolve '{it['name']}': its sketch wasn't rebuilt, skipped")
+            return
+        axis = it.get("axis")
+        if not axis:
+            self.note(f"Revolve '{it['name']}': axis isn't a sketch line, skipped")
+            return
+        a, b = sw_to_onshape(axis["start"]), sw_to_onshape(axis["end"])
+        axis_fid = axis_eid = None
+        for other in self.sketches.values():          # axis may live in this or another sketch
+            for s, e, eid in other["lines"]:
+                if (norm(sub(s, a)) < 1e-8 and norm(sub(e, b)) < 1e-8) or \
+                   (norm(sub(s, b)) < 1e-8 and norm(sub(e, a)) < 1e-8):
+                    axis_fid, axis_eid = other["featureId"], eid
+                    break
+            if axis_fid:
+                break
+        if not axis_fid:
+            self.note(f"Revolve '{it['name']}': couldn't find its axis line in the rebuilt sketches, skipped")
+            return
+        edge = self.b.fs(fs_sketch_edge(axis_fid, axis_eid))
+        edge_ids = edge if isinstance(edge, list) else [edge]
+
+        rtype, a1, a2 = it["type"], it["angle1"], it["angle2"]
+        params = [
+            p_enum("bodyType", "ExtendedToolBodyType", "SOLID"),
+            p_enum("operationType", "NewBodyOperationType", self.operation(it)),
+            q_ids("entities", self.regions(sk)),
+            q_ids("axis", edge_ids),
+            p_bool("oppositeDirection", bool(it.get("reverse"))),
+        ]
+        if rtype == "ONE_DIRECTION" and abs(a1 - 2 * math.pi) < 1e-9:
+            params.append(p_enum("revolveType", "RevolveType", "FULL"))
+        elif rtype == "ONE_DIRECTION":
+            params += [p_enum("revolveType", "RevolveType", "ONE_DIRECTION"), p_qty("angle", deg(a1))]
+            self.note(f"Revolve '{it['name']}': partial revolve; check it turns the same way as in SolidWorks")
+        elif rtype == "MID_PLANE":
+            params += [p_enum("revolveType", "RevolveType", "SYMMETRIC"), p_qty("angle", deg(a1))]
+        elif rtype == "TWO_DIRECTIONS":
+            params += [p_enum("revolveType", "RevolveType", "TWO_DIRECTIONS"), p_qty("angle", deg(a1)),
+                       p_qty("angleBack", deg(a2))]
+            self.note(f"Revolve '{it['name']}': two-direction revolve; check it turns the same way as in SolidWorks")
+        else:
+            self.note(f"Revolve '{it['name']}': revolve type {rtype} not supported, skipped")
+            return
+        fid, status = self.b.add({"btType": "BTMFeature-134", "featureType": "revolve",
+                                  "name": it["name"], "parameters": params})
+        self.log.append((it["name"], "revolve", status))
+
+    # driver -------------------------------------------------------------
+    def run(self, data):
+        handlers = {"plane": self.do_plane, "sketch": self.do_sketch,
+                    "extrude": self.do_extrude, "revolve": self.do_revolve}
+        for it in data["features"]:
+            kind = it["kind"]
+            if kind == "unsupported":
+                self.note(f"'{it['name']}' ({it['swType']}) isn't supported yet, skipped")
+                continue
+            print(f"- {kind}: {it['name']}")
+            try:
+                handlers[kind](it)
+            except OnshapeError as e:
+                self.note(f"{kind} '{it['name']}' failed: {e}")
+        for name, kind, status in self.log:
+            if status not in ("OK", "DRY_RUN"):
+                self.note(f"Onshape reports {status} on {kind} '{name}'")
+
+
+def perpendicular(n):
+    a = [1, 0, 0] if abs(n[0]) < 0.9 else [0, 1, 0]
+    return unit(cross(cross(n, a), n))
+
+
+def compare_mass(sw: dict, onshape: dict) -> list[str]:
+    lines = []
+    body = (onshape.get("bodies") or {}).get("-all-") or {}
+    pairs = [("Volume", sw.get("volume"), (body.get("volume") or [None])[0], 1e9, "mm³"),
+             ("Surface area", sw.get("surfaceArea"), (body.get("periphery") or [None])[0], 1e6, "mm²")]
+    for label, a, b, k, unit_name in pairs:
+        if a is None or b is None:
+            lines.append(f"{label}: couldn't compare")
+            continue
+        diff = abs(a - b) / a * 100 if a else 0.0
+        verdict = "match" if diff < 0.01 else "MISMATCH"
+        lines.append(f"{label}: SolidWorks {a * k:,.3f} {unit_name}, Onshape {b * k:,.3f} {unit_name} "
+                     f"({diff:.4f}% diff, {verdict})")
+    return lines
+
+
+# ----------------------------------------------------------------------------- main
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description="Rebuild a SolidWorks feature tree (from sw_extract.py) in Onshape.")
+    p.add_argument("json", type=Path, nargs="?", help="Feature JSON written by sw_extract.py")
+    p.add_argument("--document-url", help="Onshape document or Part Studio URL to build into "
+                                          "(default: a new document)")
+    p.add_argument("--new-document", metavar="NAME", help="Name for the new document")
+    p.add_argument("--dry-run", action="store_true", help="Don't call Onshape; write the feature JSON instead")
+    p.add_argument("--dump-features", metavar="URL", help="Print the features of an Onshape Part Studio and exit")
+    args = p.parse_args(argv)
+
+    try:
+        if args.dump_features:
+            m = DOC_URL_RE.search(args.dump_features)
+            if not m or not m.group(3):
+                p.error("--dump-features needs a Part Studio URL (with /e/<id>)")
+            c = client_from_env()
+            print(json.dumps(c.get_features(*m.groups()), indent=2))
+            return 0
+        if not args.json:
+            p.error("give the .features.json file from sw_extract.py")
+
+        data = json.loads(args.json.read_text())
+        if data.get("format") != "sw-feature-tree":
+            print("Error: that isn't a file from sw_extract.py.", file=sys.stderr)
+            return 2
+
+        if args.dry_run:
+            backend = DryRunBackend()
+            rb = Rebuilder(backend, dry_run=True)
+            rb.run(data)
+            out = args.json.with_name(args.json.name.replace(".features.json", "") + ".onshape-features.json")
+            out.write_text(json.dumps(backend.features, indent=2))
+            print(f"\nDry run: wrote {len(backend.features)} Onshape features to {out}")
+            return 0
+
+        c = client_from_env()
+        if args.document_url:
+            m = DOC_URL_RE.search(args.document_url)
+            if not m:
+                print("Error: couldn't find /documents/<id>/w/<id> in that URL.", file=sys.stderr)
+                return 2
+            did, wid, eid = m.groups()
+            eid = eid or c.first_part_studio(did, wid)
+        else:
+            name = args.new_document or Path(data.get("source", "Part")).stem
+            print(f"Creating document '{name}'...")
+            did, wid = c.create_document(name)
+            eid = c.first_part_studio(did, wid)
+
+        rb = Rebuilder(LiveBackend(c, did, wid, eid))
+        rb.run(data)
+
+        report = [f"Rebuild of {data.get('source')}", f"Onshape: {c.document_url(did, wid, eid)}", ""]
+        try:
+            report += compare_mass(data.get("massProperties") or {}, c.mass_properties(did, wid, eid))
+        except OnshapeError as e:
+            report.append(f"Couldn't read Onshape mass properties: {e}")
+        report += ["", f"{len(rb.log)} features built."]
+        if rb.problems:
+            report += ["Needs attention:"] + [f"  - {x}" for x in rb.problems]
+        report_path = args.json.with_name(args.json.name.replace(".features.json", "") + ".rebuild-report.txt")
+        report_path.write_text("\n".join(report) + "\n")
+        print("\n" + "\n".join(report))
+        print(f"\nReport saved to {report_path}")
+        return 0 if not rb.problems else 1
+    except OnshapeError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
