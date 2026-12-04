@@ -13,6 +13,9 @@ https://cad.onshape.com/user/developer):
 
 Examples:
 
+    # Pick the file in a dialog box (also what happens if you double-click the script)
+    python sw_to_onshape.py
+
     # Import into a brand-new document named after the file
     python sw_to_onshape.py bracket.SLDPRT
 
@@ -109,7 +112,8 @@ class OnshapeClient:
 
 def parse_args(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Import a SolidWorks part file into Onshape.")
-    p.add_argument("file", type=Path, help="Path to the SolidWorks part (.sldprt)")
+    p.add_argument("file", type=Path, nargs="?",
+                   help="Path to the SolidWorks part (.sldprt). Omit it to pick a file in a dialog.")
     target = p.add_mutually_exclusive_group()
     target.add_argument("--new-document", metavar="NAME",
                         help="Name for a new document (default: new document named after the file)")
@@ -130,8 +134,34 @@ def parse_args(argv=None) -> argparse.Namespace:
     return args
 
 
+def pick_file() -> Path | None:
+    """Show a native file-open dialog filtered to SolidWorks parts. Returns None if cancelled."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+    except ImportError:
+        print("Error: tkinter isn't available, so no file dialog. Pass the file path on the command line.",
+              file=sys.stderr)
+        return None
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)  # keep the dialog in front of the console window
+    chosen = filedialog.askopenfilename(
+        title="Choose a SolidWorks part to import into Onshape",
+        filetypes=[("SolidWorks parts", "*.sldprt *.SLDPRT"), ("All files", "*.*")],
+    )
+    root.destroy()
+    return Path(chosen) if chosen else None
+
+
 def main(argv=None) -> int:
     args = parse_args(argv)
+    if args.file is None:
+        picked = pick_file()
+        if picked is None:
+            print("No file selected.")
+            return 2
+        args.file = picked
     path: Path = args.file.expanduser().resolve()
 
     if not path.is_file():
@@ -187,4 +217,9 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    launched_without_args = len(sys.argv) == 1
+    code = main()
+    if launched_without_args and sys.stdin and sys.stdin.isatty():
+        # Keep the console open when the script was double-clicked, so the result can be read.
+        input("\nPress Enter to close...")
+    sys.exit(code)

@@ -8,8 +8,12 @@
 3. Set them in your shell:
    - macOS/Linux: `export ONSHAPE_ACCESS_KEY=...` and `export ONSHAPE_SECRET_KEY=...`
    - Windows PowerShell: `$env:ONSHAPE_ACCESS_KEY="..."` and `$env:ONSHAPE_SECRET_KEY="..."`
+   - Windows, saved permanently (needed if you double-click the script): `setx ONSHAPE_ACCESS_KEY "..."` and `setx ONSHAPE_SECRET_KEY "..."`, then open a new window
 
 ## Usage
+Run it with no arguments, or double-click `sw_to_onshape.py` on Windows, and a file dialog opens so you can choose the `.sldprt` file. The part goes into a new document named after the file, and the window waits for Enter before closing so you can read the link.
+
+You can also pass the file and options on the command line:
 ```
 python sw_to_onshape.py bracket.SLDPRT                                  # new doc named "bracket"
 python sw_to_onshape.py bracket.SLDPRT --new-document "Bracket rev B"   # new doc, custom name
