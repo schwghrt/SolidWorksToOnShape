@@ -451,6 +451,81 @@ def fs_match_bodies(targets):
 }}"""
 
 
+def fs_inspect(fids):
+    """Where each feature's sketch vertices / bodies ended up, and each sketch's plane."""
+    ids = ", ".join(f'"{fid}"' for fid in fids)
+    return f"""function(context is Context, queries is map)
+{{
+    var out = {{}};
+    for (var fid in [{ids}])
+    {{
+        var r = {{}};
+        var verts = qCreatedBy(makeId(fid), EntityType.VERTEX);
+        var bodies = qCreatedBy(makeId(fid), EntityType.BODY);
+        var q = size(evaluateQuery(context, bodies)) > 0 ? bodies : verts;
+        if (size(evaluateQuery(context, q)) > 0)
+        {{
+            var box = evBox3d(context, {{ "topology" : q, "tight" : true }});
+            r.min = [box.minCorner[0] / meter, box.minCorner[1] / meter, box.minCorner[2] / meter];
+            r.max = [box.maxCorner[0] / meter, box.maxCorner[1] / meter, box.maxCorner[2] / meter];
+        }}
+        var edges = evaluateQuery(context, qCreatedBy(makeId(fid), EntityType.EDGE));
+        if (size(edges) > 0 && size(evaluateQuery(context, bodies)) == 0)
+        {{
+            try silent
+            {{
+                var pl = evOwnerSketchPlane(context, {{ "entity" : edges[0] }});
+                r.planeOrigin = [pl.origin[0] / meter, pl.origin[1] / meter, pl.origin[2] / meter];
+                r.planeNormal = [pl.normal[0], pl.normal[1], pl.normal[2]];
+                r.planeX = [pl.x[0], pl.x[1], pl.x[2]];
+            }}
+        }}
+        out[fid] = r;
+    }}
+    return out;
+}}"""
+
+
+def expected_sketch_box(sk):
+    pts = []
+    for e in sk.get("entities", []):
+        if e.get("construction") or e["type"] == "point":
+            continue
+        for k in ("start", "end"):
+            if k in e:
+                pts.append(sw_to_onshape(e[k]))
+        if e["type"] == "circle":
+            c, r = e["center"], e["radius"]
+            pts += [sw_to_onshape([c[0] + dx, c[1] + dy, c[2] + dz]) for dx, dy, dz in
+                    ((r, 0, 0), (-r, 0, 0), (0, r, 0), (0, -r, 0), (0, 0, r), (0, 0, -r))]
+    if not pts:
+        return None
+    return [min(p[i] for p in pts) for i in range(3)], [max(p[i] for p in pts) for i in range(3)]
+
+
+def inspect(c, data, did, wid, eid):
+    """Print where each rebuilt sketch and body is in Onshape, next to where SolidWorks has it."""
+    feats = c.get_features(did, wid, eid).get("features", [])
+    by_name = {f.get("name"): f.get("featureId") for f in feats}
+    res = c.eval_featurescript(did, wid, eid, fs_inspect([f.get("featureId") for f in feats])) or {}
+    fmt = lambda v: "(" + ", ".join(f"{x * 1000:8.2f}" for x in v) + ")"  # noqa: E731
+    print("Positions in mm, Onshape axes (SolidWorks x, y, z -> x, -z, y)\n")
+    for it in data["features"]:
+        fid = by_name.get(it["name"])
+        if not fid or it["kind"] == "plane":
+            continue
+        r = res.get(fid) or {}
+        print(f"{it['name']} ({it['kind']})")
+        if "min" in r:
+            print(f"   Onshape    min {fmt(r['min'])}  max {fmt(r['max'])}")
+        if it["kind"] == "sketch":
+            exp = expected_sketch_box(it)
+            if exp:
+                print(f"   SolidWorks min {fmt(exp[0])}  max {fmt(exp[1])}")
+            if "planeOrigin" in r:
+                print(f"   sketch plane origin {fmt(r['planeOrigin'])} normal {r['planeNormal']} x {r['planeX']}")
+
+
 # ----------------------------------------------------------------------------- backends
 
 class LiveBackend:
@@ -945,6 +1020,8 @@ def main(argv=None) -> int:
     p.add_argument("--new-document", metavar="NAME", help="Always create a new document, with this name")
     p.add_argument("--dry-run", action="store_true", help="Don't call Onshape; write the feature JSON instead")
     p.add_argument("--dump-features", metavar="URL", help="Print the features of an Onshape Part Studio and exit")
+    p.add_argument("--inspect", action="store_true",
+                   help="Don't rebuild: compare where the last rebuild put each sketch and body (2 API calls)")
     args = p.parse_args(argv)
 
     try:
@@ -970,6 +1047,17 @@ def main(argv=None) -> int:
         if data.get("format") != "sw-feature-tree":
             print("Error: that isn't a file from sw_extract.py.", file=sys.stderr)
             return 2
+
+        if args.inspect:
+            state_path = args.json.with_name(args.json.name.replace(".features.json", "") + ".onshape.json")
+            if not state_path.is_file():
+                print("Error: no earlier rebuild of this part to inspect.", file=sys.stderr)
+                return 2
+            prev = json.loads(state_path.read_text())
+            c = client_from_env()
+            inspect(c, data, prev["did"], prev["wid"], prev["eid"])
+            print(f"\n{c.calls} Onshape API calls.")
+            return 0
 
         if args.dry_run:
             backend = DryRunBackend()
