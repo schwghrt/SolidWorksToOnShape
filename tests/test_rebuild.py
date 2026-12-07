@@ -241,3 +241,24 @@ def test_body_keep_deletes_everything_else():
 def test_body_keep_with_unknown_body_falls_back_to_shape_match():
     q, r = run_bodies(True, ["Imported1"], known=())
     assert 'qTransient("MAIN")' in q
+
+
+def _square(c, h):
+    x, y = c
+    pts = [(x - h, y - h), (x + h, y - h), (x + h, y + h), (x - h, y + h), (x - h, y - h)]
+    return [{"type": "line", "start": [a[0], a[1], 0.0], "end": [b[0], b[1], 0.0]} for a, b in zip(pts, pts[1:])]
+
+
+def test_nested_loops_pick_alternate_regions_like_solidworks():
+    # frame, inner frame, and a shape inside the inner frame (like the battery icon's lightning bolt)
+    ents = _square((0, 0), 0.010) + _square((0, 0), 0.008) + _square((0, 0), 0.003)
+    top = rb.Frame([0, 0, 0], [0, 0, 1], [1, 0, 0])
+    pts = rb.nested_region_points(ents, top, [0, 0, 1])
+    assert len(pts) == 2
+    ring, core = sorted(pts, key=lambda p: -max(abs(p[0]), abs(p[1])))
+    assert 0.008 < max(abs(ring[0]), abs(ring[1])) < 0.010 and max(abs(core[0]), abs(core[1])) < 0.003
+
+
+def test_single_level_holes_are_left_to_onshape():
+    ents = _square((0, 0), 0.010) + _square((0, 0), 0.008)
+    assert rb.nested_region_points(ents, rb.Frame([0, 0, 0], [0, 0, 1], [1, 0, 0]), [0, 0, 1]) is None
