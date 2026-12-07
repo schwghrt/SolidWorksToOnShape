@@ -227,10 +227,13 @@ def profile_sketch_name(feat):
 
 def read_extrude(feat, operation, report):
     d = call(feat, "GetDefinition")
-    try:
-        operation = "ADD" if call(d, "IsBossFeature") else "REMOVE"
-    except Exception:
-        pass
+    # "Extrusion"/"Boss" are always bosses and "Cut" always a cut. Only the
+    # ambiguous "ICE" type asks IsBossFeature (which is False for a base extrude).
+    if call(feat, "GetTypeName2") not in ("Extrusion", "Boss", "Cut"):
+        try:
+            operation = "ADD" if call(d, "IsBossFeature") else "REMOVE"
+        except Exception:
+            pass
     out = {
         "kind": "extrude",
         "name": feat.Name,

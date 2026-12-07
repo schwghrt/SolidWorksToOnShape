@@ -135,3 +135,12 @@ def test_cut_detected_from_definition_not_type_name():
     cut = Feature("Cut-Extrude2", "ICE", definition=CutData(), subs=[sketch])
     items, _ = sx.walk_tree(App(), Model([cut]))
     assert items[1]["operation"] == "REMOVE" and items[1]["swType"] == "ICE"
+
+
+def test_base_extrude_stays_a_boss_even_if_isbossfeature_is_false():
+    class BaseData(ExtrudeData):
+        IsBossFeature = False
+    sketch = Feature("Sketch2", "ProfileFeature", specific=Sketch([Line((0, 0), (0.1, 0))], offset=[0, 0, 0]))
+    boss = Feature("Boss-Extrude1", "Extrusion", definition=BaseData(), subs=[sketch])
+    items, _ = sx.walk_tree(App(), Model([boss]))
+    assert items[1]["operation"] == "ADD"
