@@ -262,3 +262,12 @@ def test_nested_loops_pick_alternate_regions_like_solidworks():
 def test_single_level_holes_are_left_to_onshape():
     ents = _square((0, 0), 0.010) + _square((0, 0), 0.008)
     assert rb.nested_region_points(ents, rb.Frame([0, 0, 0], [0, 0, 1], [1, 0, 0]), [0, 0, 1]) is None
+
+
+def test_body_delete_of_a_skipped_feature_is_quietly_dropped():
+    b = BodyBackend()
+    r = rb.Rebuilder(b)
+    r.run({"features": [{"kind": "unsupported", "name": "Surface-Offset1", "swType": "OffsetRefSurface"},
+                        {"kind": "deleteBodies", "name": "Body-Delete/Keep 1", "keep": False,
+                         "bodies": [{"name": "Surface-Offset1", "centroid": [0, 0, 0]}]}]})
+    assert b.features == [] and len(r.problems) == 1
