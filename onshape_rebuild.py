@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -499,9 +500,30 @@ class DryRunBackend:
 
 # ----------------------------------------------------------------------------- rebuild
 
+class _Wrapped:
+    """A backend with some methods replaced."""
+
+    def __init__(self, inner, **overrides):
+        self._inner, self._over = inner, overrides
+
+    def __getattr__(self, name):
+        return self._over.get(name) or getattr(self._inner, name)
+
+
+BODY_NAME_RE = re.compile(r"^(.*?)(?:\[(\d+)\])?$")
+
+
 class Rebuilder:
     def __init__(self, backend, dry_run=False):
         self.b, self.dry = backend, dry_run
+        self.fids = {}            # SolidWorks feature name -> Onshape feature id
+        add = backend.add
+
+        def add_and_remember(feature):
+            fid, status = add(feature)
+            self.fids[feature.get("name")] = fid
+            return fid, status
+        self.b = _Wrapped(backend, add=add_and_remember)
         self.sketches = {}        # SW name -> {"featureId", "entities", "frame", "lines"}
         self.plane_fids = []      # Onshape feature ids of planes we created
         self.local_planes = {}    # name -> frame dict (for dry-run lookup)
@@ -803,40 +825,57 @@ class Rebuilder:
 
     # body delete/keep ---------------------------------------------------
     def do_delete_bodies(self, it):
-        targets = [{"centroid": sw_to_onshape(b["centroid"]), "volume": b.get("volume")}
-                   for b in it.get("bodies", []) if b.get("centroid")]
+        """SolidWorks names a body after the feature that made it ("Boss-Extrude14[2]"), so the
+        bodies are found in Onshape by that feature; centroid and volume are the fallback."""
         what = "Body-Keep" if it.get("keep") else "Body-Delete"
-        if not targets:
+        bodies = it.get("bodies", [])
+        if not bodies:
             self.note(f"{what} '{it['name']}': no bodies were read from SolidWorks, skipped")
             return
+        by_feature, unnamed = [], []
+        for b in bodies:
+            feat = BODY_NAME_RE.match(b.get("name") or "").group(1)
+            if feat in self.fids:
+                if self.fids[feat] not in by_feature:
+                    by_feature.append(self.fids[feat])
+            else:
+                unnamed.append(b)
+        queries = [f'qCreatedBy(makeId("{fid}"), EntityType.BODY)' for fid in by_feature]
+        if unnamed:
+            found = self.match_bodies_by_shape(unnamed, what, it["name"])
+            if found is None:
+                if it.get("keep"):
+                    self.note(f"{what} '{it['name']}': not every kept body was found, so nothing was deleted")
+                    return
+            else:
+                queries += [f'qTransient("{i}")' for i in found]
+        if not queries:
+            self.note(f"{what} '{it['name']}': none of its bodies were found in Onshape, skipped")
+            return
+        named = f"qUnion([{', '.join(queries)}])"
+        expr = f"qSubtraction(qAllModifiableSolidBodies(), {named})" if it.get("keep") else named
+        fid, status = self.b.add({"btType": "BTMFeature-134", "featureType": "deleteBodies",
+                                  "name": it["name"], "parameters": [q_fs("entities", expr)]})
+        self.log.append((it["name"], "body delete", status))
+
+    def match_bodies_by_shape(self, bodies, what, name):
+        """Transient ids of the Onshape bodies matching these by centroid (within 1 mm) and volume,
+        or None if any is missing."""
+        targets = [{"centroid": sw_to_onshape(b["centroid"]), "volume": b.get("volume")}
+                   for b in bodies if b.get("centroid")]
         res = self.b.fs(fs_match_bodies(targets)) or {}
         ids = [i[0] if isinstance(i, list) else i for i in (res.get("ids") or [])]
-        matched, doubtful = set(), []
-        for t, m in zip(it["bodies"], res.get("matches") or []):
+        found, missing = [], []
+        for b, m in zip(bodies, res.get("matches") or []):
             idx = int(m.get("index", -1)) if isinstance(m, dict) else -1
-            label = t.get("name") or "a body"
-            if idx < 0 or idx >= len(ids):
-                doubtful.append(f"{label}: no body left to match")
-                continue
-            matched.add(idx)
-            gap, ratio = float(m.get("gap") or 0), float(m.get("ratio") or 1)
-            if gap > 0.5e-3 or abs(ratio - 1) > 0.1:
-                doubtful.append(f"{label}: closest Onshape body is {gap * 1000:.2f} mm off, "
-                                f"{ratio * 100:.0f}% of its volume")
-        if len(matched) < len(targets) and it.get("keep"):
-            self.note(f"{what} '{it['name']}': not every kept body was found, so nothing was deleted "
-                      f"({'; '.join(doubtful)})")
-            return
-        delete = [ids[i] for i in range(len(ids)) if (i not in matched) == bool(it.get("keep"))]
-        if doubtful:
-            self.note(f"{what} '{it['name']}': check which bodies it removed ({'; '.join(doubtful)})")
-        if not delete:
-            self.note(f"{what} '{it['name']}': no bodies to delete in Onshape, skipped")
-            return
-        fid, status = self.b.add({"btType": "BTMFeature-134", "featureType": "deleteBodies",
-                                  "name": it["name"], "parameters": [q_ids("entities", delete)]})
-        print(f"    deletes {len(delete)} of {len(ids)} bodies")
-        self.log.append((it["name"], "body delete", status))
+            gap = float(m.get("gap") or 0) if isinstance(m, dict) else 0
+            if 0 <= idx < len(ids) and gap <= 1e-3:
+                found.append(ids[idx])
+            else:
+                missing.append(f"{b.get('name') or 'a body'}" + (f" (nearest {gap * 1000:.1f} mm away)" if idx >= 0 else ""))
+        if missing:
+            self.note(f"{what} '{name}': not found in Onshape: {', '.join(missing)}")
+        return found if not missing else None
 
     # driver -------------------------------------------------------------
     def run(self, data):

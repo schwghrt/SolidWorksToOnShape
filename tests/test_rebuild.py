@@ -214,17 +214,28 @@ class BodyBackend(rb.DryRunBackend):
         return super().fs(script)
 
 
-def test_body_keep_deletes_every_other_body():
+def run_bodies(keep, names, known=("Boss-Extrude14", "Boss-Extrude15")):
     b = BodyBackend()
     r = rb.Rebuilder(b)
-    r.run({"features": [{"kind": "deleteBodies", "name": "Body-Delete/Keep 1", "keep": True,
-                         "bodies": [{"name": "Boss-Extrude1", "centroid": [0, 0.001, 0.003], "volume": 6e-6}]}]})
-    assert params(b.features[0])["entities"] == ["TEXT1", "TEXT2"] and r.problems == []
+    for n in known:
+        r.b.add({"name": n})
+    r.run({"features": [{"kind": "deleteBodies", "name": "Body-Delete/Keep 1", "keep": keep,
+                         "bodies": [{"name": n, "centroid": [0, 0.001, 0.003], "volume": 6e-6} for n in names]}]})
+    return params(b.features[-1])["entities"] if b.features[-1].get("featureType") == "deleteBodies" else None, r
 
 
-def test_body_delete_deletes_only_the_named_body():
-    b = BodyBackend()
-    r = rb.Rebuilder(b)
-    r.run({"features": [{"kind": "deleteBodies", "name": "Body-Delete1", "keep": False,
-                         "bodies": [{"name": "Boss-Extrude1", "centroid": [0, 0.001, 0.003], "volume": 6e-6}]}]})
-    assert params(b.features[0])["entities"] == ["MAIN"]
+def test_body_delete_finds_bodies_by_the_feature_that_made_them():
+    q, r = run_bodies(False, ["Boss-Extrude14[1]", "Boss-Extrude14[2]", "Boss-Extrude15[1]"])
+    assert q == 'query = qUnion([qCreatedBy(makeId("F1"), EntityType.BODY), qCreatedBy(makeId("F2"), EntityType.BODY)]);'
+    assert r.problems == []
+
+
+def test_body_keep_deletes_everything_else():
+    q, r = run_bodies(True, ["Boss-Extrude1"], known=("Boss-Extrude1",))
+    assert q == ('query = qSubtraction(qAllModifiableSolidBodies(), '
+                 'qUnion([qCreatedBy(makeId("F1"), EntityType.BODY)]));')
+
+
+def test_body_keep_with_unknown_body_falls_back_to_shape_match():
+    q, r = run_bodies(True, ["Imported1"], known=())
+    assert 'qTransient("MAIN")' in q
