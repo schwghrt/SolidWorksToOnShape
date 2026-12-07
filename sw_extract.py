@@ -382,7 +382,7 @@ def read_spline(seg, to_model, plane, construction, report, sketch_name):
             raise RuntimeError(f"GetBCurveParams5 failed: {e}") from e
         dim, order = int(spd.Dimension), int(spd.Order)
         cps = _out_array(spd, "GetControlPoints")
-        knots = _out_array(spd, "GetKnots")
+        knots = _out_array(spd, "GetKnotPoints")
         pts = [cps[i:i + dim] for i in range(0, len(cps) - dim + 1, dim)]
         weights = [p[3] for p in pts] if dim == 4 else None
         xyz = [p[:3] for p in pts]

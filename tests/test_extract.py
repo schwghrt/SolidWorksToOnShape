@@ -238,7 +238,7 @@ class SplineData:
     def GetControlPoints(self):
         return (True, (0.0, 0.0, 0.0, 0.01, 0.02, 0.0, 0.02, 0.0, 0.0))
 
-    def GetKnots(self):
+    def GetKnotPoints(self):
         return (True, (0.0, 0.0, 0.0, 1.0, 1.0, 1.0))
 
 
