@@ -144,3 +144,34 @@ def test_base_extrude_stays_a_boss_even_if_isbossfeature_is_false():
     boss = Feature("Boss-Extrude1", "Extrusion", definition=BaseData(), subs=[sketch])
     items, _ = sx.walk_tree(App(), Model([boss]))
     assert items[1]["operation"] == "ADD"
+
+
+def test_xform_uses_local_math_when_it_matches_solidworks():
+    class RotTransform:
+        # 90 deg about Z, row-vector convention (row i = image of axis i), plus translation
+        ArrayData = (0, 1, 0, -1, 0, 0, 0, 0, 1, 0.5, 0.25, 0.0, 1.0, 0, 0, 0)
+
+    class MU:
+        calls = 0
+
+        def CreatePoint(self, xyz):
+            return Pt(xyz)
+
+    class Pt:
+        def __init__(self, xyz):
+            self.xyz = list(xyz)
+
+        def MultiplyTransform(self, t):
+            MU.calls += 1
+            x, y, z = self.xyz
+            return Arr([-y + 0.5, x + 0.25, z])
+
+    class A:
+        GetMathUtility = MU()
+
+    xf = sx.Xform(A(), RotTransform())
+    assert xf.mode == "row"
+    before = MU.calls
+    assert xf.point([1.0, 2.0, 3.0]) == [-1.5, 1.25, 3.0]
+    assert xf.vector([1.0, 0.0, 0.0]) == [0.0, 1.0, 0.0]
+    assert MU.calls == before  # no SolidWorks round trips after calibration

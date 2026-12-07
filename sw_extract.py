@@ -156,19 +156,56 @@ def open_part(app, path: Path):
 
 
 class Xform:
-    """Applies a SolidWorks MathTransform with SolidWorks' own math, so conventions can't drift."""
+    """Applies a SolidWorks MathTransform to points and vectors.
+
+    Calling SolidWorks for every point is slow (two COM round trips each, which
+    adds up to minutes on text-heavy sketches). So the transform's 4x3 matrix is
+    read once and applied in Python. The matrix layout is checked against
+    SolidWorks' own math on a test point first; if neither layout matches,
+    every point goes through SolidWorks as before.
+    """
+
+    _TEST = (0.0123, -0.0456, 0.0789)
 
     def __init__(self, app, transform):
         self.mu = call(app, "GetMathUtility")
         self.t = transform
+        self.mode = "com"
+        try:
+            a = [float(v) for v in transform.ArrayData]
+            self.r, self.tr, self.s = [a[0:3], a[3:6], a[6:9]], a[9:12], a[12] or 1.0
+            expected = self._com_point(self._TEST)
+            for mode in ("row", "col"):
+                self.mode = mode
+                if all(abs(x - y) < 1e-12 for x, y in zip(self.point(self._TEST), expected)):
+                    break
+            else:
+                self.mode = "com"
+        except Exception:
+            self.mode = "com"
 
-    def point(self, xyz):
+    def _com_point(self, xyz):
         p = call(call(self.mu, "CreatePoint", _doubles(xyz)), "MultiplyTransform", self.t)
         return [float(v) for v in p.ArrayData[:3]]
 
+    def _rotate(self, v):
+        r = self.r
+        if self.mode == "row":   # v . R
+            return [v[0] * r[0][i] + v[1] * r[1][i] + v[2] * r[2][i] for i in range(3)]
+        return [sum(r[i][j] * v[j] for j in range(3)) for i in range(3)]  # R . v
+
+    def point(self, xyz):
+        if self.mode == "com":
+            return self._com_point(xyz)
+        rv = self._rotate(xyz)
+        return [rv[i] * self.s + self.tr[i] for i in range(3)]
+
     def vector(self, xyz):
-        v = call(call(self.mu, "CreateVector", _doubles(xyz)), "MultiplyTransform", self.t)
-        d = [float(c) for c in v.ArrayData[:3]]
+        if self.mode == "com":
+            v = call(call(self.mu, "CreateVector", _doubles(xyz)), "MultiplyTransform", self.t)
+            d = [float(c) for c in v.ArrayData[:3]]
+        else:
+            d = self._rotate(xyz)
         n = math.sqrt(sum(c * c for c in d)) or 1.0
         return [c / n for c in d]
 
