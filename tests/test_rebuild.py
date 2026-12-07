@@ -83,3 +83,15 @@ def test_mass_comparison():
     lines = rb.compare_mass({"volume": 1e-6, "surfaceArea": 6e-4},
                             {"bodies": {"-all-": {"volume": [1e-6, 0, 0], "periphery": [6.1e-4, 0, 0]}}})
     assert "match" in lines[0] and "MISMATCH" in lines[1]
+
+
+def test_fs_value_parsing_fully_qualified_types():
+    q = "com.belmonttech.serialize.fsvalue."
+    raw = {"btType": q + "BTFSValueMap", "value": [
+        {"btType": q + "BTFSValueMapEntry", "key": {"btType": q + "BTFSValueString", "value": "id"},
+         "value": {"btType": q + "BTFSValueString", "value": "JDC"}},
+        {"btType": q + "BTFSValueMapEntry", "key": {"btType": q + "BTFSValueString", "value": "x"},
+         "value": {"btType": q + "BTFSValueArray", "value": [{"btType": q + "BTFSValueNumber", "value": 1.0}]}},
+    ]}
+    assert fs_value(raw) == {"id": "JDC", "x": [1.0]}
+    assert fs_value({"btType": q + "BTFSValueUndefined"}) is None

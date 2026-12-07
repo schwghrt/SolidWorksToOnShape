@@ -309,6 +309,8 @@ class Rebuilder:
             if abs(abs(dot(normal, fr["normal"])) - 1) < ANG_TOL:
                 offset = dot(origin, fr["normal"])
                 base = self.find_plane(fr["origin"], fr["normal"])
+                if not isinstance(base, dict):
+                    raise OnshapeError(f"unexpected plane lookup result: {str(base)[:300]}")
                 feat = {"btType": "BTMFeature-134", "featureType": "cPlane", "name": it["name"], "parameters": [
                     q_ids("entities", [base["id"]]),
                     p_enum("cplaneType", "CPlaneType", "OFFSET"),
@@ -330,6 +332,8 @@ class Rebuilder:
         if not found:
             self.note(f"Sketch '{it['name']}': no matching plane or face in Onshape, skipped")
             return
+        if not isinstance(found, dict):
+            raise OnshapeError(f"unexpected plane lookup result: {str(found)[:300]}")
         frame = Frame(found["origin"], found["normal"], found["x"])
         model_entities = [{**e, **{k: sw_to_onshape(e[k]) for k in ("start", "end", "center", "at") if k in e}}
                           for e in it["entities"]]

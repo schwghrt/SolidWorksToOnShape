@@ -84,11 +84,15 @@ def fs_value(v):
     """Convert an Onshape BTFSValue JSON tree into plain Python values."""
     if not isinstance(v, dict):
         return v
-    bt = v.get("btType", "")
-    if bt.startswith("BTFSValueMap"):
+    # btType may be short ("BTFSValueMap-1062") or fully qualified
+    # ("com.belmonttech.serialize.fsvalue.BTFSValueMap"), so match on the name.
+    bt = v.get("btType", "") or v.get("typeName", "")
+    if "BTFSValueMapEntry" in bt:
+        return fs_value(v.get("value"))
+    if "BTFSValueMap" in bt:
         return {fs_value(e["key"]): fs_value(e["value"]) for e in v.get("value", [])}
-    if bt.startswith("BTFSValueArray"):
+    if "BTFSValueArray" in bt:
         return [fs_value(x) for x in v.get("value", [])]
-    if bt.startswith("BTFSValueUndefined"):
+    if "BTFSValueUndefined" in bt:
         return None
     return v.get("value")
