@@ -56,16 +56,18 @@ def test_dry_run_sample():
     r = rb.Rebuilder(backend, dry_run=True)
     r.run(json.loads(SAMPLE.read_text()))
     feats = {f["name"]: f for f in backend.features}
-    assert list(feats) == ["Sketch1", "Boss-Extrude1", "Sketch2", "Cut-Extrude1", "Plane1", "Sketch3", "Revolve1",
+    assert list(feats) == ["Sketch1", "Boss-Extrude1", "Plane Sketch2", "Sketch2", "Cut-Extrude1", "Plane1", "Sketch3", "Revolve1",
                            "Fillet1", "Chamfer1"]
     assert params(feats["Sketch1"])["sketchPlane"] == 'query = qCreatedBy(makeId("Front"), EntityType.FACE);'
     assert "qSketchRegion" in params(feats["Boss-Extrude1"])["entities"]
+    # a sketch on a face parallel to a default plane goes on an offset plane made for it
+    assert params(feats["Sketch2"])["sketchPlane"] == 'query = qCreatedBy(makeId("F3"), EntityType.FACE);'
     boss, cut = params(feats["Boss-Extrude1"]), params(feats["Cut-Extrude1"])
     assert boss["operationType"] == "NEW" and boss["depth"] == "10 mm" and boss["oppositeDirection"] is False
     assert cut["operationType"] == "REMOVE" and cut["endBound"] == "THROUGH_ALL" and cut["oppositeDirection"] is True
     plane = params(feats["Plane1"])
     assert plane["entities"] == 'query = qCreatedBy(makeId("Top"), EntityType.FACE);' and plane["offset"] == "60 mm" and plane["oppositeDirection"] is False
-    assert params(feats["Sketch3"])["sketchPlane"] == ["<Plane1>"]
+    assert params(feats["Sketch3"])["sketchPlane"] == 'query = qCreatedBy(makeId("F6"), EntityType.FACE);'
     rev = params(feats["Revolve1"])
     assert rev["revolveType"] == "FULL" and rev["operationType"] == "ADD"
     assert "sketchEntityQuery" in rev["axis"]

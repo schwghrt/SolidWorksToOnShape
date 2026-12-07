@@ -611,14 +611,17 @@ class Rebuilder:
         print(f"  ! {msg}")
 
     # planes -------------------------------------------------------------
-    def find_plane(self, origin, normal):
+    def find_plane(self, origin, normal, faces=True):
         for name, fr in DEFAULT_PLANES.items():   # known frames: no Onshape call needed
             if coplanar(origin, normal, fr):
                 return {"query": fs_default_plane(name), **fr}
+        for name, fr in self.local_planes.items():   # planes this rebuild made: known frames too
+            if coplanar(origin, normal, fr):
+                return {"query": f'qCreatedBy(makeId("{fr["fid"]}"), EntityType.FACE)',
+                        **{k: fr[k] for k in ("origin", "normal", "x")}}
+        if not faces:
+            return None
         if self.dry:
-            for name, fr in self.local_planes.items():
-                if coplanar(origin, normal, fr):
-                    return {"id": f"<{name}>", **fr}
             return {"id": "<face>", "origin": origin, "normal": normal, "x": perpendicular(normal)}
         return self.b.fs(fs_find_plane(origin, normal, self.plane_fids))
 
@@ -638,7 +641,8 @@ class Rebuilder:
                 ]}
                 fid, status = self.b.add(feat)
                 self.plane_fids.append(fid)
-                self.local_planes[name] = {"origin": scale(fr["normal"], offset), "normal": fr["normal"], "x": fr["x"]}
+                self.local_planes[name] = {"origin": scale(fr["normal"], offset), "normal": fr["normal"],
+                                           "x": fr["x"], "fid": fid}
                 self.log.append((name, "plane", status))
                 return fid
         return None
@@ -655,13 +659,33 @@ class Rebuilder:
     def do_sketch(self, it):
         pl = it["plane"]
         origin, normal = sw_to_onshape(pl["origin"]), unit(sw_to_onshape(pl["normal"]))
-        found = self.find_plane(origin, normal)
+        found = self.find_plane(origin, normal, faces=False)
+        if found is None and \
+                any(abs(abs(dot(normal, fr["normal"])) - 1) < ANG_TOL for fr in DEFAULT_PLANES.values()):
+            # A face parallel to Front/Top/Right. Onshape doesn't always lay a sketch on a face the
+            # way its plane reads (Sketch14 on Battery Cover landed ~50 mm off), so use an offset
+            # plane at the same place instead: its sketch frame is known exactly, and later
+            # sketches at that height reuse it with no lookup.
+            if self.make_offset_plane(f"Plane {it['name']}", origin, normal):
+                found = self.find_plane(origin, normal, faces=False)
+        if found is None:
+            found = self.find_plane(origin, normal)
         if not found:
             # The face it sat on doesn't exist here (e.g. an earlier feature was skipped):
             # put the sketch on an offset plane in the same place instead.
             if self.make_offset_plane(f"{it['name']} plane", origin, normal):
                 self.note(f"Sketch '{it['name']}': its face wasn't found, so it's on a new offset plane")
-                found = self.find_plane(origin, normal)
+                found = self.find_plane(origin, normal, faces=False)
+        if found is None and \
+                any(abs(abs(dot(normal, fr["normal"])) - 1) < ANG_TOL for fr in DEFAULT_PLANES.values()):
+            # A face parallel to Front/Top/Right. Onshape doesn't always lay a sketch on a face the
+            # way its plane reads (Sketch14 on Battery Cover landed ~50 mm off), so use an offset
+            # plane at the same place instead: its sketch frame is known exactly, and later
+            # sketches at that height reuse it with no lookup.
+            if self.make_offset_plane(f"Plane {it['name']}", origin, normal):
+                found = self.find_plane(origin, normal, faces=False)
+        if found is None:
+            found = self.find_plane(origin, normal)
         if not found:
             self.note(f"Sketch '{it['name']}': no matching plane or face in Onshape, skipped")
             return
