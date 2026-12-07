@@ -46,7 +46,8 @@ END_CONDITIONS = {               # swEndConditions_e
 REVOLVE_TYPES = {0: "ONE_DIRECTION", 1: "MID_PLANE", 2: "TWO_DIRECTIONS"}  # swRevolveType_e
 
 # Feature types handled in stage 1, by IFeature.GetTypeName2
-EXTRUDE_TYPES = {"Extrusion": "ADD", "Boss": "ADD", "Cut": "REMOVE", "ICE": "ADD"}
+# Boss vs cut is read from IExtrudeFeatureData2.IsBossFeature; this map is only a fallback.
+EXTRUDE_TYPES = {"Extrusion": "ADD", "Boss": "ADD", "Cut": "REMOVE", "ICE": "REMOVE"}
 REVOLVE_TYPES_BY_NAME = {"Revolution": "ADD", "RevCut": "REMOVE"}
 
 # Tree items that carry no geometry and are skipped silently
@@ -226,9 +227,14 @@ def profile_sketch_name(feat):
 
 def read_extrude(feat, operation, report):
     d = call(feat, "GetDefinition")
+    try:
+        operation = "ADD" if call(d, "IsBossFeature") else "REMOVE"
+    except Exception:
+        pass
     out = {
         "kind": "extrude",
         "name": feat.Name,
+        "swType": call(feat, "GetTypeName2"),
         "operation": operation,
         "sketch": profile_sketch_name(feat),
         "reverse": bool(d.ReverseDirection),

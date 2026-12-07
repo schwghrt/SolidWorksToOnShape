@@ -366,7 +366,9 @@ class Rebuilder:
 
     def regions(self, sk):
         ids = self.b.fs(fs_sketch_regions(sk["featureId"]))
-        return ids if isinstance(ids, list) else [ids]
+        if not ids:
+            return []
+        return [i for i in (ids if isinstance(ids, list) else [ids]) if i]
 
     def operation(self, it):
         if it["operation"] == "REMOVE":
@@ -394,10 +396,15 @@ class Rebuilder:
             direction = scale(direction, -1)
         opposite = dot(direction, sk["frame"].normal) < 0
 
+        regions = self.regions(sk)
+        if not regions:
+            self.note(f"Extrude '{it['name']}': sketch '{it['sketch']}' has no closed profile here "
+                      f"(its skipped items probably formed it), skipped")
+            return
         params = [
             p_enum("bodyType", "ExtendedToolBodyType", "SOLID"),
             p_enum("operationType", "NewBodyOperationType", self.operation(it)),
-            q_ids("entities", self.regions(sk)),
+            q_ids("entities", regions),
             p_bool("oppositeDirection", opposite),
         ]
         end = d1["end"]
@@ -495,7 +502,7 @@ class Rebuilder:
             except OnshapeError as e:
                 self.note(f"{kind} '{it['name']}' failed: {e}")
         for name, kind, status in self.log:
-            if status not in ("OK", "DRY_RUN"):
+            if status not in ("OK", "INFO", "DRY_RUN"):
                 self.note(f"Onshape reports {status} on {kind} '{name}'")
 
 

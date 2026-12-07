@@ -82,6 +82,7 @@ class ExtrudeData:
     FlipSideToCut = False
     BothDirections = False
     IsThinFeature = False
+    IsBossFeature = True
 
     def GetEndCondition(self, fwd): return 0
     def GetDepth(self, fwd): return 0.01
@@ -125,3 +126,12 @@ def test_walk_tree_with_pywin32_style_objects():
     assert sk["entities"][1]["type"] == "circle" and math.isclose(sk["entities"][1]["radius"], 0.01)
     assert items[1]["sketch"] == "Sketch1" and items[1]["dir1"] == {"end": "BLIND", "endCode": 0, "depth": 0.01}
     assert report == []
+
+
+def test_cut_detected_from_definition_not_type_name():
+    class CutData(ExtrudeData):
+        IsBossFeature = False
+    sketch = Feature("Sketch2", "ProfileFeature", specific=Sketch([Line((0, 0), (0.1, 0))], offset=[0, 0, 0]))
+    cut = Feature("Cut-Extrude2", "ICE", definition=CutData(), subs=[sketch])
+    items, _ = sx.walk_tree(App(), Model([cut]))
+    assert items[1]["operation"] == "REMOVE" and items[1]["swType"] == "ICE"
