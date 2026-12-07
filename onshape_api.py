@@ -69,7 +69,7 @@ class OnshapeClient:
 
     def eval_featurescript(self, did: str, wid: str, eid: str, script: str):
         data = self._call("POST", f"/partstudios/d/{did}/w/{wid}/e/{eid}/featurescript",
-                          json={"script": script, "queries": []})
+                          json={"script": script, "queries": {}})
         errors = [n for n in data.get("notices", []) if n.get("level") == "ERROR"]
         if errors:
             raise OnshapeError(f"FeatureScript error: {errors[0].get('message')}")
