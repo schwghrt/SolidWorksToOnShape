@@ -30,12 +30,17 @@ class OnshapeClient:
         self.session = requests.Session()
         self.session.auth = (access_key, secret_key)
         self.session.headers["Accept"] = "application/json;charset=UTF-8; qs=0.09"
+        self.calls = 0          # successful calls, i.e. the ones Onshape counts against the yearly limit
 
     def _url(self, path: str) -> str:
         return f"{self.base_url}/api/{API_VERSION}{path}"
 
     def _call(self, method: str, path: str, **kw) -> dict | list:
         resp = self.session.request(method, self._url(path), **kw)
+        if resp.status_code == 402:
+            raise OnshapeError("Onshape refused the call (402): the yearly API call limit for this account is used up.")
+        if resp.status_code < 400:
+            self.calls += 1
         if resp.status_code == 401:
             raise OnshapeError("Authentication failed (401). Check ONSHAPE_ACCESS_KEY / ONSHAPE_SECRET_KEY.")
         if resp.status_code == 403:

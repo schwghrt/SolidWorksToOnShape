@@ -736,7 +736,7 @@ def main(argv=None) -> int:
             report += compare_mass(data.get("massProperties") or {}, c.mass_properties(did, wid, eid))
         except OnshapeError as e:
             report.append(f"Couldn't read Onshape mass properties: {e}")
-        report += ["", f"{len(rb.log)} features built."]
+        report += ["", f"{len(rb.log)} features built, using {c.calls} Onshape API calls."]
         if rb.problems:
             report += ["Needs attention:"] + [f"  - {x}" for x in rb.problems]
         report_path = args.json.with_name(args.json.name.replace(".features.json", "") + ".rebuild-report.txt")
