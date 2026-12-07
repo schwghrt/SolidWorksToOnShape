@@ -632,6 +632,8 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    from output_capture import capture_output_to_clipboard
+    capture_output_to_clipboard()
     code = main()
     if len(sys.argv) == 1 and sys.stdin and sys.stdin.isatty():
         input("\nPress Enter to close...")

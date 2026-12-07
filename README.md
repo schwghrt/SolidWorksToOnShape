@@ -45,6 +45,8 @@ Options for `onshape_rebuild.py`:
 - `--dry-run`: no Onshape calls; writes the Onshape feature JSON it would send
 - `--dump-features "<Part Studio URL>"`: print the raw features of a Part Studio (handy for comparing with a feature made by hand)
 
+Both scripts copy everything they print to the clipboard when they finish (add `--no-clipboard` to turn that off).
+
 `onshape_rebuild.py` exits with 0 when everything was rebuilt, and 1 when something was skipped or failed (see the report).
 
 ## Other script
