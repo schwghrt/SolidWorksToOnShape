@@ -56,16 +56,18 @@ def test_dry_run_sample():
     r = rb.Rebuilder(backend, dry_run=True)
     r.run(json.loads(SAMPLE.read_text()))
     feats = {f["name"]: f for f in backend.features}
-    assert list(feats) == ["Sketch1", "Boss-Extrude1", "Sketch2", "Cut-Extrude1", "Plane1", "Sketch3", "Revolve1",
+    assert list(feats) == ["Sketch1", "Boss-Extrude1", "Plane Sketch2", "Sketch2", "Cut-Extrude1", "Plane1", "Sketch3", "Revolve1",
                            "Fillet1", "Chamfer1"]
     assert params(feats["Sketch1"])["sketchPlane"] == 'query = qCreatedBy(makeId("Front"), EntityType.FACE);'
     assert "qSketchRegion" in params(feats["Boss-Extrude1"])["entities"]
+    # a sketch on a face parallel to a default plane goes on an offset plane made for it
+    assert params(feats["Sketch2"])["sketchPlane"] == 'query = qCreatedBy(makeId("F3"), EntityType.FACE);'
     boss, cut = params(feats["Boss-Extrude1"]), params(feats["Cut-Extrude1"])
     assert boss["operationType"] == "NEW" and boss["depth"] == "10 mm" and boss["oppositeDirection"] is False
     assert cut["operationType"] == "REMOVE" and cut["endBound"] == "THROUGH_ALL" and cut["oppositeDirection"] is True
     plane = params(feats["Plane1"])
     assert plane["entities"] == 'query = qCreatedBy(makeId("Top"), EntityType.FACE);' and plane["offset"] == "60 mm" and plane["oppositeDirection"] is False
-    assert params(feats["Sketch3"])["sketchPlane"] == ["<Plane1>"]
+    assert params(feats["Sketch3"])["sketchPlane"] == 'query = qCreatedBy(makeId("F6"), EntityType.FACE);'
     rev = params(feats["Revolve1"])
     assert rev["revolveType"] == "FULL" and rev["operationType"] == "ADD"
     assert "sketchEntityQuery" in rev["axis"]
@@ -205,3 +207,58 @@ def test_second_run_reuses_the_document(tmp_path, monkeypatch):
     rb.main([str(src)])
     assert fake.log == ["create_document", "create_part_studio", "delete E1"]
     assert json.loads((tmp_path / "Plate.onshape.json").read_text())["eid"] == "E2"
+
+
+class BodyBackend(rb.DryRunBackend):
+    def fs(self, script):
+        if "evApproximateCentroid" in script:
+            return {"ids": ["MAIN", "TEXT1", "TEXT2"], "matches": [{"index": 0, "gap": 1e-5, "ratio": 1.01}]}
+        return super().fs(script)
+
+
+def run_bodies(keep, names, known=("Boss-Extrude14", "Boss-Extrude15")):
+    b = BodyBackend()
+    r = rb.Rebuilder(b)
+    for n in known:
+        r.b.add({"name": n})
+    r.run({"features": [{"kind": "deleteBodies", "name": "Body-Delete/Keep 1", "keep": keep,
+                         "bodies": [{"name": n, "centroid": [0, 0.001, 0.003], "volume": 6e-6} for n in names]}]})
+    return params(b.features[-1])["entities"] if b.features[-1].get("featureType") == "deleteBodies" else None, r
+
+
+def test_body_delete_finds_bodies_by_the_feature_that_made_them():
+    q, r = run_bodies(False, ["Boss-Extrude14[1]", "Boss-Extrude14[2]", "Boss-Extrude15[1]"])
+    assert q == 'query = qUnion([qCreatedBy(makeId("F1"), EntityType.BODY), qCreatedBy(makeId("F2"), EntityType.BODY)]);'
+    assert r.problems == []
+
+
+def test_body_keep_deletes_everything_else():
+    q, r = run_bodies(True, ["Boss-Extrude1"], known=("Boss-Extrude1",))
+    assert q == ('query = qSubtraction(qAllModifiableSolidBodies(), '
+                 'qUnion([qCreatedBy(makeId("F1"), EntityType.BODY)]));')
+
+
+def test_body_keep_with_unknown_body_falls_back_to_shape_match():
+    q, r = run_bodies(True, ["Imported1"], known=())
+    assert 'qTransient("MAIN")' in q
+
+
+def _square(c, h):
+    x, y = c
+    pts = [(x - h, y - h), (x + h, y - h), (x + h, y + h), (x - h, y + h), (x - h, y - h)]
+    return [{"type": "line", "start": [a[0], a[1], 0.0], "end": [b[0], b[1], 0.0]} for a, b in zip(pts, pts[1:])]
+
+
+def test_nested_loops_pick_alternate_regions_like_solidworks():
+    # frame, inner frame, and a shape inside the inner frame (like the battery icon's lightning bolt)
+    ents = _square((0, 0), 0.010) + _square((0, 0), 0.008) + _square((0, 0), 0.003)
+    top = rb.Frame([0, 0, 0], [0, 0, 1], [1, 0, 0])
+    pts = rb.nested_region_points(ents, top, [0, 0, 1])
+    assert len(pts) == 2
+    ring, core = sorted(pts, key=lambda p: -max(abs(p[0]), abs(p[1])))
+    assert 0.008 < max(abs(ring[0]), abs(ring[1])) < 0.010 and max(abs(core[0]), abs(core[1])) < 0.003
+
+
+def test_single_level_holes_are_left_to_onshape():
+    ents = _square((0, 0), 0.010) + _square((0, 0), 0.008)
+    assert rb.nested_region_points(ents, rb.Frame([0, 0, 0], [0, 0, 1], [1, 0, 0]), [0, 0, 1]) is None

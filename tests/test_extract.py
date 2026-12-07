@@ -262,3 +262,32 @@ def test_spline_read_with_control_points_in_sketch_space():
     assert sp["type"] == "spline" and sp["degree"] == 2 and sp["knots"] == [0, 0, 0, 1, 1, 1]
     assert sp["controlPoints"][1] == [0.01, 0.02, 0.005] and sp["through"][1] == [0.01, 0.01, 0.005]
     assert report == []
+
+
+class Body:
+    def __init__(self, name, mp):
+        self.Name, self.mp = name, mp
+
+    def GetMassProperties(self, density):
+        return tuple(self.mp)
+
+
+class DeleteBodyData:
+    KeepBodies = True
+
+    def __init__(self, bodies):
+        self.Bodies = tuple(bodies)
+
+    def AccessSelections(self, model, comp):
+        self.accessed = True
+
+    ReleaseSelectionAccess = None
+
+
+def test_body_keep_reads_bodies_with_centroid_and_volume():
+    dd = DeleteBodyData([Body("Boss-Extrude1", [0.01, 0.001, 0.0, 6e-6, 7e-3, 6e-6])])
+    feat = Feature("Body-Delete/Keep 1", "DeleteBody", definition=dd)
+    items, report = sx.walk_tree(App(), Model([feat]))
+    it = items[0]
+    assert it["kind"] == "deleteBodies" and it["keep"] is True and dd.accessed and report == []
+    assert it["bodies"] == [{"name": "Boss-Extrude1", "centroid": [0.01, 0.001, 0.0], "volume": 6e-6, "area": 7e-3}]

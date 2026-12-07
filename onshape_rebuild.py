@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -299,6 +300,135 @@ def sketch_entities(sk: dict, frame: Frame, sw_normal: Vec, spline_mode: str = "
 
 # ----------------------------------------------------------------------------- FeatureScript snippets
 
+# ----------------------------------------------------------------------------- nested profiles
+
+def _polyline(e, frame, flipped):
+    """A sketch curve as 2D points in the sketch frame, or None for points/construction."""
+    kind = e["type"]
+    if e.get("construction") or kind == "point":
+        return None
+    if kind == "line":
+        return [frame.uv(e["start"]), frame.uv(e["end"])]
+    if kind == "circle":
+        cx, cy = frame.uv(e["center"])
+        r = e["radius"]
+        return [(cx + r * math.cos(a), cy + r * math.sin(a)) for a in
+                (2 * math.pi * i / 32 for i in range(33))]
+    if kind == "arc":
+        cx, cy = frame.uv(e["center"])
+        s, t = frame.uv(e["start"]), frame.uv(e["end"])
+        ccw = e["ccw"] != flipped
+        a0, a1 = math.atan2(s[1] - cy, s[0] - cx), math.atan2(t[1] - cy, t[0] - cx)
+        if ccw:
+            while a1 <= a0:
+                a1 += 2 * math.pi
+        else:
+            while a1 >= a0:
+                a1 -= 2 * math.pi
+        r = e["radius"]
+        mid = [(cx + r * math.cos(a0 + (a1 - a0) * i / 16), cy + r * math.sin(a0 + (a1 - a0) * i / 16))
+               for i in range(1, 16)]
+        return [s] + mid + [t]
+    if kind == "spline":
+        pts = [frame.uv(p) for p in spline_samples(e)]
+        if e.get("start") and e.get("end"):
+            pts[0], pts[-1] = frame.uv(e["start"]), frame.uv(e["end"])
+        return pts
+    return None
+
+
+def _loops(curves, tol=1e-7):
+    """Chain open curves end to end into closed loops; None if they don't form clean loops."""
+    loops, open_ = [], []
+    for c in curves:
+        if math.dist(c[0], c[-1]) < tol and len(c) > 2:
+            loops.append(c)
+        else:
+            open_.append(c)
+    nodes = []
+
+    def node(p):
+        for i, q in enumerate(nodes):
+            if math.dist(p, q) < tol:
+                return i
+        nodes.append(p)
+        return len(nodes) - 1
+
+    ends = [(node(c[0]), node(c[-1])) for c in open_]
+    at = {}
+    for k, (a, b) in enumerate(ends):
+        at.setdefault(a, []).append(k)
+        at.setdefault(b, []).append(k)
+    if any(len(v) != 2 for v in at.values()):
+        return None                      # a branch or a loose end: leave the regions to Onshape
+    used = set()
+    for k0 in range(len(open_)):
+        if k0 in used:
+            continue
+        pts, k, here = [], k0, ends[k0][0]
+        while k not in used:
+            used.add(k)
+            seg = open_[k] if ends[k][0] == here else open_[k][::-1]
+            here = ends[k][1] if ends[k][0] == here else ends[k][0]
+            pts += seg[:-1]
+            k = next(j for j in at[here] if j != k)
+        loops.append(pts + [pts[0]])
+    return loops
+
+
+def _inside(p, poly):
+    x, y, hit = p[0], p[1], False
+    for (x0, y0), (x1, y1) in zip(poly, poly[1:]):
+        if (y0 > y) != (y1 > y) and x < x0 + (y - y0) * (x1 - x0) / (y1 - y0):
+            hit = not hit
+    return hit
+
+
+def _dist_to(p, poly):
+    best = float("inf")
+    for a, b in zip(poly, poly[1:]):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        L = dx * dx + dy * dy
+        t = 0 if L == 0 else max(0, min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / L))
+        best = min(best, math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy))
+    return best
+
+
+def nested_region_points(entities, frame, sw_normal):
+    """SolidWorks extrudes nested closed loops alternately (outer ring in, island out, the shape
+    inside the island in again). Onshape's qSketchRegion(id, true) drops everything nested inside
+    a hole. When a sketch nests loops 2+ deep, return one point (Onshape model space) inside each
+    region SolidWorks would use; otherwise None (Onshape's own choice already matches)."""
+    flipped = dot(sw_normal, frame.normal) < 0
+    curves = [c for c in (_polyline(e, frame, flipped) for e in entities) if c]
+    loops = _loops(curves) if curves else None
+    if not loops:
+        return None
+    depth = [sum(_inside(loops[i][0], loops[j]) for j in range(len(loops)) if j != i) for i in range(len(loops))]
+    if max(depth) < 2:
+        return None
+    points = []
+    for i, loop in enumerate(loops):
+        if depth[i] % 2:
+            continue
+        holes = [loops[j] for j in range(len(loops)) if depth[j] == depth[i] + 1 and _inside(loops[j][0], loop)]
+        us, vs = [p[0] for p in loop], [p[1] for p in loop]
+        best, best_d = None, 0.0
+        n = 40
+        for a in range(1, n):
+            for b in range(1, n):
+                p = (min(us) + (max(us) - min(us)) * a / n, min(vs) + (max(vs) - min(vs)) * b / n)
+                if not _inside(p, loop) or any(_inside(p, h) for h in holes):
+                    continue
+                d = min([_dist_to(p, loop)] + [_dist_to(p, h) for h in holes])
+                if d > best_d:
+                    best, best_d = p, d
+        if best is None:
+            return None
+        points.append([frame.origin[k] + best[0] * frame.x[k] + best[1] * frame.y[k] for k in range(3)])
+    return points
+
+
 def fs_vec(v):
     return "vector(" + ", ".join(repr(float(c)) for c in v) + ")"
 
@@ -398,6 +528,133 @@ def fs_find_edges(point_sets):
 }}"""
 
 
+def fs_match_bodies(targets):
+    """Match SolidWorks bodies (Onshape-space centroid in m, volume in m^3) to Onshape solid bodies.
+
+    Each target takes the unmatched body with the closest centroid, with volume
+    as a tie-breaker. Returns every body's id, which ones matched, and how well.
+    """
+    rows = ", ".join(f"[{fs_vec(t['centroid'])} * meter, {float(t.get('volume') or 0)!r}]" for t in targets)
+    return f"""function(context is Context, queries is map)
+{{
+    var bodies = evaluateQuery(context, qAllModifiableSolidBodies());
+    var info = [];
+    for (var b in bodies)
+    {{
+        info = append(info, {{ "c" : evApproximateCentroid(context, {{ "entities" : b }}),
+                               "v" : evVolume(context, {{ "entities" : b }}) / (meter ^ 3) }});
+    }}
+    var used = {{}};
+    var matches = [];
+    for (var t in [{rows}])
+    {{
+        var best = -1;
+        var bestScore = inf;
+        for (var i = 0; i < size(info); i += 1)
+        {{
+            if (used[i] == true)
+                continue;
+            var ratio = t[1] > 0 ? info[i].v / t[1] : 1;
+            var score = norm(info[i].c - t[0]) / meter * 1000 + 10 * abs(ratio - 1);
+            if (score < bestScore)
+            {{
+                best = i;
+                bestScore = score;
+            }}
+        }}
+        if (best < 0)
+        {{
+            matches = append(matches, {{ "index" : -1 }});
+            continue;
+        }}
+        used[best] = true;
+        matches = append(matches, {{ "index" : best, "gap" : norm(info[best].c - t[0]) / meter,
+                                     "ratio" : t[1] > 0 ? info[best].v / t[1] : 1 }});
+    }}
+    var ids = [];
+    for (var b in bodies)
+    {{
+        ids = append(ids, transientQueriesToStrings(b));
+    }}
+    return {{ "ids" : ids, "matches" : matches }};
+}}"""
+
+
+def fs_inspect(fids):
+    """Where each feature's sketch vertices / bodies ended up, and each sketch's plane."""
+    ids = ", ".join(f'"{fid}"' for fid in fids)
+    return f"""function(context is Context, queries is map)
+{{
+    var result = {{}};
+    for (var fid in [{ids}])
+    {{
+        var r = {{}};
+        var verts = qCreatedBy(makeId(fid), EntityType.VERTEX);
+        var bodies = qCreatedBy(makeId(fid), EntityType.BODY);
+        var q = size(evaluateQuery(context, bodies)) > 0 ? bodies : verts;
+        if (size(evaluateQuery(context, q)) > 0)
+        {{
+            var bb = evBox3d(context, {{ "topology" : q, "tight" : true }});
+            r.min = [bb.minCorner[0] / meter, bb.minCorner[1] / meter, bb.minCorner[2] / meter];
+            r.max = [bb.maxCorner[0] / meter, bb.maxCorner[1] / meter, bb.maxCorner[2] / meter];
+        }}
+        var edges = evaluateQuery(context, qCreatedBy(makeId(fid), EntityType.EDGE));
+        if (size(edges) > 0 && size(evaluateQuery(context, bodies)) == 0)
+        {{
+            try silent
+            {{
+                var pl = evOwnerSketchPlane(context, {{ "entity" : edges[0] }});
+                r.planeOrigin = [pl.origin[0] / meter, pl.origin[1] / meter, pl.origin[2] / meter];
+                r.planeNormal = [pl.normal[0], pl.normal[1], pl.normal[2]];
+                r.planeX = [pl.x[0], pl.x[1], pl.x[2]];
+            }}
+        }}
+        result[fid] = r;
+    }}
+    return result;
+}}"""
+
+
+def expected_sketch_box(sk):
+    pts = []
+    for e in sk.get("entities", []):
+        if e.get("construction") or e["type"] == "point":
+            continue
+        for k in ("start", "end"):
+            if k in e:
+                pts.append(sw_to_onshape(e[k]))
+        if e["type"] == "circle":
+            c, r = e["center"], e["radius"]
+            pts += [sw_to_onshape([c[0] + dx, c[1] + dy, c[2] + dz]) for dx, dy, dz in
+                    ((r, 0, 0), (-r, 0, 0), (0, r, 0), (0, -r, 0), (0, 0, r), (0, 0, -r))]
+    if not pts:
+        return None
+    return [min(p[i] for p in pts) for i in range(3)], [max(p[i] for p in pts) for i in range(3)]
+
+
+def inspect(c, data, did, wid, eid):
+    """Print where each rebuilt sketch and body is in Onshape, next to where SolidWorks has it."""
+    feats = c.get_features(did, wid, eid).get("features", [])
+    by_name = {f.get("name"): f.get("featureId") for f in feats}
+    res = c.eval_featurescript(did, wid, eid, fs_inspect([f.get("featureId") for f in feats])) or {}
+    fmt = lambda v: "(" + ", ".join(f"{x * 1000:8.2f}" for x in v) + ")"  # noqa: E731
+    print("Positions in mm, Onshape axes (SolidWorks x, y, z -> x, -z, y)\n")
+    for it in data["features"]:
+        fid = by_name.get(it["name"])
+        if not fid or it["kind"] == "plane":
+            continue
+        r = res.get(fid) or {}
+        print(f"{it['name']} ({it['kind']})")
+        if "min" in r:
+            print(f"   Onshape    min {fmt(r['min'])}  max {fmt(r['max'])}")
+        if it["kind"] == "sketch":
+            exp = expected_sketch_box(it)
+            if exp:
+                print(f"   SolidWorks min {fmt(exp[0])}  max {fmt(exp[1])}")
+            if "planeOrigin" in r:
+                print(f"   sketch plane origin {fmt(r['planeOrigin'])} normal {r['planeNormal']} x {r['planeX']}")
+
+
 # ----------------------------------------------------------------------------- backends
 
 class LiveBackend:
@@ -436,6 +693,10 @@ class DryRunBackend:
             return "PLANE"   # handled by caller in dry-run
         if "qSketchRegion" in script:
             return ["REGIONS"]
+        if "evApproximateCentroid" in script:
+            n = script.count("* meter, ")
+            return {"ids": [f"BODY{i}" for i in range(n + 1)],
+                    "matches": [{"index": i, "gap": 0, "ratio": 1} for i in range(n)]}
         if "qContainsPoint" in script:
             return [{"ids": ["EDGE"], "gap": 0} for _ in range(script.count("[vector("))]
         return ["EDGE"]
@@ -443,9 +704,30 @@ class DryRunBackend:
 
 # ----------------------------------------------------------------------------- rebuild
 
+class _Wrapped:
+    """A backend with some methods replaced."""
+
+    def __init__(self, inner, **overrides):
+        self._inner, self._over = inner, overrides
+
+    def __getattr__(self, name):
+        return self._over.get(name) or getattr(self._inner, name)
+
+
+BODY_NAME_RE = re.compile(r"^(.*?)(?:\[(\d+)\])?$")
+
+
 class Rebuilder:
     def __init__(self, backend, dry_run=False):
         self.b, self.dry = backend, dry_run
+        self.fids = {}            # SolidWorks feature name -> Onshape feature id
+        add = backend.add
+
+        def add_and_remember(feature):
+            fid, status = add(feature)
+            self.fids[feature.get("name")] = fid
+            return fid, status
+        self.b = _Wrapped(backend, add=add_and_remember)
         self.sketches = {}        # SW name -> {"featureId", "entities", "frame", "lines"}
         self.plane_fids = []      # Onshape feature ids of planes we created
         self.local_planes = {}    # name -> frame dict (for dry-run lookup)
@@ -458,14 +740,17 @@ class Rebuilder:
         print(f"  ! {msg}")
 
     # planes -------------------------------------------------------------
-    def find_plane(self, origin, normal):
+    def find_plane(self, origin, normal, faces=True):
         for name, fr in DEFAULT_PLANES.items():   # known frames: no Onshape call needed
             if coplanar(origin, normal, fr):
                 return {"query": fs_default_plane(name), **fr}
+        for name, fr in self.local_planes.items():   # planes this rebuild made: known frames too
+            if coplanar(origin, normal, fr):
+                return {"query": f'qCreatedBy(makeId("{fr["fid"]}"), EntityType.FACE)',
+                        **{k: fr[k] for k in ("origin", "normal", "x")}}
+        if not faces:
+            return None
         if self.dry:
-            for name, fr in self.local_planes.items():
-                if coplanar(origin, normal, fr):
-                    return {"id": f"<{name}>", **fr}
             return {"id": "<face>", "origin": origin, "normal": normal, "x": perpendicular(normal)}
         return self.b.fs(fs_find_plane(origin, normal, self.plane_fids))
 
@@ -485,7 +770,8 @@ class Rebuilder:
                 ]}
                 fid, status = self.b.add(feat)
                 self.plane_fids.append(fid)
-                self.local_planes[name] = {"origin": scale(fr["normal"], offset), "normal": fr["normal"], "x": fr["x"]}
+                self.local_planes[name] = {"origin": scale(fr["normal"], offset), "normal": fr["normal"],
+                                           "x": fr["x"], "fid": fid}
                 self.log.append((name, "plane", status))
                 return fid
         return None
@@ -502,13 +788,33 @@ class Rebuilder:
     def do_sketch(self, it):
         pl = it["plane"]
         origin, normal = sw_to_onshape(pl["origin"]), unit(sw_to_onshape(pl["normal"]))
-        found = self.find_plane(origin, normal)
+        found = self.find_plane(origin, normal, faces=False)
+        if found is None and \
+                any(abs(abs(dot(normal, fr["normal"])) - 1) < ANG_TOL for fr in DEFAULT_PLANES.values()):
+            # A face parallel to Front/Top/Right. Onshape doesn't always lay a sketch on a face the
+            # way its plane reads (Sketch14 on Battery Cover landed ~50 mm off), so use an offset
+            # plane at the same place instead: its sketch frame is known exactly, and later
+            # sketches at that height reuse it with no lookup.
+            if self.make_offset_plane(f"Plane {it['name']}", origin, normal):
+                found = self.find_plane(origin, normal, faces=False)
+        if found is None:
+            found = self.find_plane(origin, normal)
         if not found:
             # The face it sat on doesn't exist here (e.g. an earlier feature was skipped):
             # put the sketch on an offset plane in the same place instead.
             if self.make_offset_plane(f"{it['name']} plane", origin, normal):
                 self.note(f"Sketch '{it['name']}': its face wasn't found, so it's on a new offset plane")
-                found = self.find_plane(origin, normal)
+                found = self.find_plane(origin, normal, faces=False)
+        if found is None and \
+                any(abs(abs(dot(normal, fr["normal"])) - 1) < ANG_TOL for fr in DEFAULT_PLANES.values()):
+            # A face parallel to Front/Top/Right. Onshape doesn't always lay a sketch on a face the
+            # way its plane reads (Sketch14 on Battery Cover landed ~50 mm off), so use an offset
+            # plane at the same place instead: its sketch frame is known exactly, and later
+            # sketches at that height reuse it with no lookup.
+            if self.make_offset_plane(f"Plane {it['name']}", origin, normal):
+                found = self.find_plane(origin, normal, faces=False)
+        if found is None:
+            found = self.find_plane(origin, normal)
         if not found:
             self.note(f"Sketch '{it['name']}': no matching plane or face in Onshape, skipped")
             return
@@ -550,7 +856,8 @@ class Rebuilder:
                             [e for e in entities if e["entityId"].startswith("line")]):
             lines.append((src["start"], src["end"], ent["entityId"]))
         self.sketches[it["name"]] = {"featureId": fid, "frame": frame, "swNormal": normal, "lines": lines,
-                                     "skipped": it.get("skipped", [])}
+                                     "skipped": it.get("skipped", []),
+                                     "regionPoints": nested_region_points(model_entities, frame, normal)}
         self.log.append((it["name"], "sketch", status))
         skipped = it.get("skipped", [])
         for kind in sorted(set(skipped)):
@@ -559,6 +866,10 @@ class Rebuilder:
 
     def regions(self, param_id, sk):
         """The sketch's closed regions, resolved by Onshape inside the feature (no extra call)."""
+        if sk.get("regionPoints"):   # nested loops: pick the regions SolidWorks would
+            all_regions = f'qSketchRegion(makeId("{sk["featureId"]}"), false)'
+            picks = ", ".join(f"qContainsPoint({all_regions}, {fs_vec(p)} * meter)" for p in sk["regionPoints"])
+            return q_fs(param_id, f"qUnion([{picks}])")
         return q_fs(param_id, f'qSketchRegion(makeId("{sk["featureId"]}"), true)')
 
     def operation(self, it):
@@ -745,11 +1056,66 @@ class Rebuilder:
                                   "name": it["name"], "parameters": params})
         self.log.append((it["name"], "chamfer", status))
 
+    # body delete/keep ---------------------------------------------------
+    def do_delete_bodies(self, it):
+        """SolidWorks names a body after the feature that made it ("Boss-Extrude14[2]"), so the
+        bodies are found in Onshape by that feature; centroid and volume are the fallback."""
+        what = "Body-Keep" if it.get("keep") else "Body-Delete"
+        bodies = it.get("bodies", [])
+        if not bodies:
+            self.note(f"{what} '{it['name']}': no bodies were read from SolidWorks, skipped")
+            return
+        by_feature, unnamed = [], []
+        for b in bodies:
+            feat = BODY_NAME_RE.match(b.get("name") or "").group(1)
+            if feat in self.fids:
+                if self.fids[feat] not in by_feature:
+                    by_feature.append(self.fids[feat])
+            else:
+                unnamed.append(b)
+        queries = [f'qCreatedBy(makeId("{fid}"), EntityType.BODY)' for fid in by_feature]
+        if unnamed:
+            found = self.match_bodies_by_shape(unnamed, what, it["name"])
+            if found is None:
+                if it.get("keep"):
+                    self.note(f"{what} '{it['name']}': not every kept body was found, so nothing was deleted")
+                    return
+            else:
+                queries += [f'qTransient("{i}")' for i in found]
+        if not queries:
+            self.note(f"{what} '{it['name']}': none of its bodies were found in Onshape, skipped")
+            return
+        named = f"qUnion([{', '.join(queries)}])"
+        expr = f"qSubtraction(qAllModifiableSolidBodies(), {named})" if it.get("keep") else named
+        fid, status = self.b.add({"btType": "BTMFeature-134", "featureType": "deleteBodies",
+                                  "name": it["name"], "parameters": [q_fs("entities", expr)]})
+        self.log.append((it["name"], "body delete", status))
+
+    def match_bodies_by_shape(self, bodies, what, name):
+        """Transient ids of the Onshape bodies matching these by centroid (within 1 mm) and volume,
+        or None if any is missing."""
+        targets = [{"centroid": sw_to_onshape(b["centroid"]), "volume": b.get("volume")}
+                   for b in bodies if b.get("centroid")]
+        res = self.b.fs(fs_match_bodies(targets)) or {}
+        ids = [i[0] if isinstance(i, list) else i for i in (res.get("ids") or [])]
+        found, missing = [], []
+        for b, m in zip(bodies, res.get("matches") or []):
+            idx = int(m.get("index", -1)) if isinstance(m, dict) else -1
+            gap = float(m.get("gap") or 0) if isinstance(m, dict) else 0
+            if 0 <= idx < len(ids) and gap <= 1e-3:
+                found.append(ids[idx])
+            else:
+                missing.append(f"{b.get('name') or 'a body'}" + (f" (nearest {gap * 1000:.1f} mm away)" if idx >= 0 else ""))
+        if missing:
+            self.note(f"{what} '{name}': not found in Onshape: {', '.join(missing)}")
+        return found if not missing else None
+
     # driver -------------------------------------------------------------
     def run(self, data):
         handlers = {"plane": self.do_plane, "sketch": self.do_sketch,
                     "extrude": self.do_extrude, "revolve": self.do_revolve,
-                    "fillet": self.do_fillet, "chamfer": self.do_chamfer}
+                    "fillet": self.do_fillet, "chamfer": self.do_chamfer,
+                    "deleteBodies": self.do_delete_bodies}
         for it in data["features"]:
             kind = it["kind"]
             if kind == "unsupported":
@@ -812,6 +1178,8 @@ def main(argv=None) -> int:
     p.add_argument("--new-document", metavar="NAME", help="Always create a new document, with this name")
     p.add_argument("--dry-run", action="store_true", help="Don't call Onshape; write the feature JSON instead")
     p.add_argument("--dump-features", metavar="URL", help="Print the features of an Onshape Part Studio and exit")
+    p.add_argument("--inspect", action="store_true",
+                   help="Don't rebuild: compare where the last rebuild put each sketch and body (2 API calls)")
     args = p.parse_args(argv)
 
     try:
@@ -837,6 +1205,17 @@ def main(argv=None) -> int:
         if data.get("format") != "sw-feature-tree":
             print("Error: that isn't a file from sw_extract.py.", file=sys.stderr)
             return 2
+
+        if args.inspect:
+            state_path = args.json.with_name(args.json.name.replace(".features.json", "") + ".onshape.json")
+            if not state_path.is_file():
+                print("Error: no earlier rebuild of this part to inspect.", file=sys.stderr)
+                return 2
+            prev = json.loads(state_path.read_text())
+            c = client_from_env()
+            inspect(c, data, prev["did"], prev["wid"], prev["eid"])
+            print(f"\n{c.calls} Onshape API calls.")
+            return 0
 
         if args.dry_run:
             backend = DryRunBackend()

@@ -623,6 +623,34 @@ def read_chamfer(model, feat, report):
     return out
 
 
+def body_summary(body):
+    """Name, volume and centroid of a SolidWorks body (model space, meters)."""
+    out = {"name": str(getattr(body, "Name", "") or "")}
+    try:
+        mp = list(call(body, "GetMassProperties", 1.0))   # [cx, cy, cz, volume, area, mass, ...]
+        out.update({"centroid": [float(v) for v in mp[:3]], "volume": float(mp[3]), "area": float(mp[4])})
+    except Exception:
+        box = list(call(body, "GetBodyBox"))              # [xmin, ymin, zmin, xmax, ymax, zmax]
+        out["centroid"] = [(float(box[i]) + float(box[i + 3])) / 2 for i in range(3)]
+    return out
+
+
+def read_delete_body(model, feat, report):
+    """Body-Delete/Keep: which bodies it names, and whether it keeps or deletes them."""
+    d = call(feat, "GetDefinition")
+    access_selections(d, model)   # rolls back so the bodies exist as they were
+    try:
+        keep = bool(getattr(d, "KeepBodies", False))
+        bodies = [body_summary(b) for b in (call(d, "Bodies") or ()) if b is not None]
+    finally:
+        call(d, "ReleaseSelectionAccess")
+    if not bodies:
+        raise RuntimeError("no bodies were read from it")
+    log(f"    {'keeps' if keep else 'deletes'} {len(bodies)} bod{'y' if len(bodies) == 1 else 'ies'}: "
+        + ", ".join(b["name"] or "?" for b in bodies))
+    return {"kind": "deleteBodies", "name": feat.Name, "keep": keep, "bodies": bodies}
+
+
 def read_ref_plane(app, feat):
     plane = call(feat, "GetSpecificFeature2")
     xf = Xform(app, plane.Transform)
@@ -660,6 +688,8 @@ def walk_tree(app, model):
                 items.append(read_chamfer(model, feat, report))
             elif ftype == "RefPlane":
                 items.append(read_ref_plane(app, feat))
+            elif ftype == "DeleteBody":
+                items.append(read_delete_body(model, feat, report))
             elif ftype in ("ProfileFeature",):
                 if name not in seen_sketches:
                     items.append(read_sketch(app, feat, report))
