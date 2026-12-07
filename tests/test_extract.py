@@ -189,10 +189,16 @@ class Curve:
         return tuple(x + (y - x) * t for x, y in zip(self.a, self.b)) + (0, 0, 0)
 
 
+class Vertex:
+    def __init__(self, p):
+        self.GetPoint = tuple(p)
+
+
 class Edge:
-    def __init__(self, a, b):
+    def __init__(self, a, b, curve=None):
         self.GetCurveParams3 = Params()
-        self.GetCurve = Curve(a, b)
+        self.GetCurve = curve or Curve(a, b)
+        self.GetStartVertex, self.GetEndVertex = Vertex(a), Vertex(b)
 
 
 class FilletData:
@@ -215,4 +221,12 @@ def test_fillet_edges_are_sampled_in_model_space():
     items, report = sx.walk_tree(App(), Model([fil]))
     assert items[0]["kind"] == "fillet" and items[0]["radius"] == 0.002 and items[0]["filletType"] == "CONSTANT"
     pts = items[0]["edges"][0]
-    assert pts[0] == [0.0, 0.0, 0.0] and math.isclose(pts[2][0], 0.05) and fd.accessed and report == []
+    assert pts[0] == [0.0, 0.0, 0.0] and pts[1] == [0.1, 0.0, 0.0]
+    assert any(math.isclose(p[0], 0.05) for p in pts) and fd.accessed and report == []
+
+
+def test_edge_uses_only_vertices_when_curve_samples_land_elsewhere():
+    # Like Fillet1 on Battery Cover: the curve parameters trace the wrong quarter of the circle.
+    off = Curve((5, 5, 5), (6, 6, 6))
+    pts = sx.edge_points(Edge((0, 0, 0), (1, 0, 0), curve=off))
+    assert pts == [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]

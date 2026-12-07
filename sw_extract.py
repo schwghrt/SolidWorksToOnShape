@@ -383,28 +383,42 @@ def read_revolve(app, model, feat, operation, report):
 # --------------------------------------------------------------------------- edges (fillets, chamfers)
 
 def edge_points(edge):
-    """A few points on an edge in model space (meters): its ends and middle.
+    """A few points on an edge in model space (meters).
 
-    Onshape finds the same edge again by looking for the edge that passes
-    through all of them.
+    The edge's end vertices are always used: they are exact. Points sampled
+    along the curve are added only if the curve's parameters line up with
+    those vertices; on some edges (e.g. arcs whose circle runs the other way)
+    ICurve.Evaluate2 over GetCurveParams3 lands on a different part of the
+    circle. Closed edges have no vertices, so they use curve samples (any
+    point on the closed curve is on the edge).
     """
-    pts = []
+    ends = []
+    for getter in ("GetStartVertex", "GetEndVertex"):
+        try:
+            v = call(edge, getter)
+            if v is not None:
+                ends.append([float(c) for c in call(v, "GetPoint")[:3]])
+        except Exception:
+            pass
+    samples = []
     try:
         params = call(edge, "GetCurveParams3")
         u0, u1 = float(params.UMinValue), float(params.UMaxValue)
         curve = call(edge, "GetCurve")
-        for t in (0.0, 0.37, 0.5, 0.81):   # off-center samples so closed edges get distinct points
+        for t in (0.0, 0.37, 0.5, 0.81, 1.0):
             res = call(curve, "Evaluate2", u0 + (u1 - u0) * t, 0)
-            pts.append([float(c) for c in res[:3]])
+            samples.append([float(c) for c in res[:3]])
     except Exception:
-        for getter in ("GetStartVertex", "GetEndVertex"):
-            try:
-                v = call(edge, getter)
-                if v is not None:
-                    pts.append([float(c) for c in call(v, "GetPoint")[:3]])
-            except Exception:
-                pass
-    return pts
+        samples = []
+    if len(ends) < 2:
+        return samples[:4] if samples else ends
+    if samples:
+        first, last = samples[0], samples[-1]
+        lined_up = ((math.dist(first, ends[0]) < 1e-7 and math.dist(last, ends[1]) < 1e-7) or
+                    (math.dist(first, ends[1]) < 1e-7 and math.dist(last, ends[0]) < 1e-7))
+        if lined_up:
+            return ends + samples[1:-1]
+    return ends
 
 
 def is_face(obj):
