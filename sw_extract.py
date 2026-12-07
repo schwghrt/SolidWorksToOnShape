@@ -10,8 +10,9 @@ onshape_rebuild.py turns into native Onshape features.
 All coordinates are written in the part's model space, in meters, so the
 rebuilder never needs to know SolidWorks' sketch coordinate conventions.
 
-Stage 1 reads: reference planes, sketches (lines, arcs, circles, points,
-construction geometry), boss/cut extrudes and boss/cut revolves. Anything
+It reads: reference planes, sketches (lines, arcs, circles, points,
+construction geometry), boss/cut extrudes, boss/cut revolves, constant-radius
+fillets and chamfers. Anything
 else is recorded as "unsupported" with its type, so the rebuild report can
 list it.
 
@@ -50,6 +51,10 @@ REVOLVE_TYPES = {0: "ONE_DIRECTION", 1: "MID_PLANE", 2: "TWO_DIRECTIONS"}  # swR
 # Boss vs cut is read from IExtrudeFeatureData2.IsBossFeature; this map is only a fallback.
 EXTRUDE_TYPES = {"Extrusion": "ADD", "Boss": "ADD", "Cut": "REMOVE", "ICE": "REMOVE"}
 REVOLVE_TYPES_BY_NAME = {"Revolution": "ADD", "RevCut": "REMOVE"}
+FILLET_TYPES = {"Fillet"}
+CHAMFER_TYPES = {"Chamfer"}
+FILLET_KINDS = {0: "CONSTANT", 1: "VARIABLE", 2: "FACE", 3: "FULL_ROUND"}          # swSimpleFilletType_e
+CHAMFER_KINDS = {1: "ANGLE_DISTANCE", 2: "DISTANCE_DISTANCE", 3: "VERTEX", 4: "EQUAL_DISTANCE"}  # swChamferType_e
 
 # Tree items that carry no geometry and are skipped silently
 SILENT_TYPES = {
@@ -124,6 +129,23 @@ def _wrap(value):
     if isinstance(value, tuple):
         return tuple(_wrap(v) for v in value)
     return value
+
+
+def access_selections(definition, model):
+    """IFeatureData.AccessSelections(model, component) with an empty component.
+
+    A plain None reaches SolidWorks as an empty VARIANT, which it rejects with
+    "Type mismatch"; it wants a null IDispatch.
+    """
+    try:
+        import pythoncom
+        import win32com.client
+        null_component = win32com.client.VARIANT(pythoncom.VT_DISPATCH, None)
+    except ImportError:  # tests without pywin32
+        null_component = None
+    ok = call(definition, "AccessSelections", model, null_component)
+    if ok is False:
+        raise RuntimeError("SolidWorks refused AccessSelections")
 
 
 def _byref_int():
@@ -258,6 +280,8 @@ def read_sketch(app, feat, report):
                         # +1 = counterclockwise about the sketch normal, -1 = clockwise
                         "ccw": call(seg, "GetRotationDir") == 1,
                     })
+            elif kind == SEG_SPLINE:
+                out["entities"].append(read_spline(seg, to_model, out["plane"], construction, report, feat.Name))
             else:
                 name = {SEG_ELLIPSE: "ellipse", SEG_SPLINE: "spline", SEG_TEXT: "text",
                         SEG_PARABOLA: "parabola"}.get(kind, f"segment type {kind}")
@@ -268,6 +292,7 @@ def read_sketch(app, feat, report):
     used = []
     for e in out["entities"]:
         used += [e[k] for k in ("start", "end", "center") if k in e]
+        used += e.get("through", []) + e.get("controlPoints", [])
     for pt in call(sketch, "GetSketchPoints2") or ():
         at = to_model.point(_xyz(pt))
         if not any(math.dist(at, u) < 1e-9 for u in used):
@@ -275,6 +300,110 @@ def read_sketch(app, feat, report):
             used.append(at)
     if out["skipped"]:
         report.append(f"Sketch '{feat.Name}': skipped {', '.join(sorted(set(out['skipped'])))}")
+    return out
+
+
+def _as_floats(res):
+    """Floats from what an [out]-array call gave back, or None."""
+    if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], (bool, int)) and \
+            isinstance(res[1], (tuple, list)):
+        res = res[1]
+    if isinstance(res, (tuple, list)) and res and all(isinstance(v, (int, float)) for v in res):
+        return [float(v) for v in res]
+    return None
+
+
+def _out_array(obj, name):
+    """Read an array from a SolidWorks method with an [out] array argument.
+
+    SplineParamData.GetControlPoints(out ControlPoints) and GetKnots(out
+    Knots) return a bool and hand the array back through a by-reference
+    argument. Called with no argument, SolidWorks answers "Parameter not
+    optional", so a by-reference VARIANT is passed and read back.
+    """
+    errors = []
+    try:
+        import pythoncom
+        import win32com.client
+        ole = obj._oleobj_
+        dispid = ole.GetIDsOfNames(name)
+        out = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_VARIANT, None)
+        ret = ole.Invoke(dispid, 0, pythoncom.DISPATCH_METHOD, True, out)
+        for candidate in (out.value, ret):
+            got = _as_floats(candidate)
+            if got:
+                return got
+        errors.append(f"by-reference call gave {ret!r}")
+    except Exception as e:  # no pywin32 (tests) or the call itself failed
+        errors.append(str(e))
+    try:
+        got = _as_floats(call(obj, name))
+        if got:
+            return got
+    except Exception as e:
+        errors.append(str(e))
+    raise RuntimeError(f"{name} failed: {'; '.join(errors)}")
+
+
+def _coplanar_all(points, plane, tol=1e-7):
+    n, o = plane["normal"], plane["origin"]
+    return all(abs(sum((p[i] - o[i]) * n[i] for i in range(3))) < tol for p in points)
+
+
+def read_spline(seg, to_model, plane, construction, report, sketch_name):
+    """A sketch spline: its exact NURBS data when SolidWorks gives it, plus its through points.
+
+    Control points are returned in model space. Whether ICurve data comes in
+    sketch or model space is decided by which reading lies in the sketch plane.
+    """
+    out = {"type": "spline", "construction": construction}
+
+    # Through points (what the user dragged in SolidWorks) - always kept as a fallback.
+    through = []
+    try:
+        raw = call(seg, "GetPoints2")
+        raw = list(raw or ())
+        if raw and isinstance(raw[0], (int, float)):
+            through = [to_model.point(raw[i:i + 3]) for i in range(0, len(raw) - 2, 3)]
+        else:
+            through = [to_model.point(_xyz(p)) for p in raw]
+    except Exception as e:
+        report.append(f"Sketch '{sketch_name}': couldn't read spline points ({e})")
+    if through:
+        out["through"] = through
+        out["start"], out["end"] = through[0], through[-1]
+
+    # Exact NURBS.
+    try:
+        curve = call(seg, "GetCurve")
+        try:
+            spd = call(curve, "GetBCurveParams5", False, False, True, False)
+        except Exception as e:
+            raise RuntimeError(f"GetBCurveParams5 failed: {e}") from e
+        dim, order = int(spd.Dimension), int(spd.Order)
+        cps = _out_array(spd, "GetControlPoints")
+        knots = _out_array(spd, "GetKnotPoints")
+        pts = [cps[i:i + dim] for i in range(0, len(cps) - dim + 1, dim)]
+        weights = [p[3] for p in pts] if dim == 4 else None
+        xyz = [p[:3] for p in pts]
+        as_model = xyz
+        as_sketch = [to_model.point(p) for p in xyz]
+        if _coplanar_all(as_model, plane) and not _coplanar_all(as_sketch, plane):
+            ctrl = as_model
+        elif _coplanar_all(as_sketch, plane) and not _coplanar_all(as_model, plane):
+            ctrl = as_sketch
+        elif through:   # both or neither lie in the plane: pick the one that starts where the spline starts
+            ctrl = min((as_model, as_sketch), key=lambda c: math.dist(c[0], through[0]) + math.dist(c[-1], through[-1]))
+        else:
+            ctrl = as_sketch
+        out.update({"degree": order - 1, "controlPoints": ctrl, "knots": knots, "weights": weights,
+                    "periodic": bool(getattr(spd, "Periodic", False))})
+        if not through:
+            out["start"], out["end"] = ctrl[0], ctrl[-1]
+    except Exception as e:
+        report.append(f"Sketch '{sketch_name}': no exact spline data ({e}); using its through points")
+    if "controlPoints" not in out and "through" not in out:
+        raise RuntimeError("spline has neither curve data nor points")
     return out
 
 
@@ -342,7 +471,7 @@ def read_revolve(app, model, feat, operation, report):
         "merge": bool(getattr(d, "Merge", True)),
         "axis": None,
     }
-    call(d, "AccessSelections", model, None)
+    access_selections(d, model)
     try:
         axis = d.Axis
         try:  # sketch line or centerline
@@ -355,6 +484,142 @@ def read_revolve(app, model, feat, operation, report):
             report.append(f"'{feat.Name}': revolve axis isn't a sketch line, which stage 1 can't rebuild")
     finally:
         call(d, "ReleaseSelectionAccess")
+    return out
+
+
+# --------------------------------------------------------------------------- edges (fillets, chamfers)
+
+def edge_points(edge):
+    """A few points on an edge in model space (meters).
+
+    The edge's end vertices are always used: they are exact. Points sampled
+    along the curve are added only if the curve's parameters line up with
+    those vertices; on some edges (e.g. arcs whose circle runs the other way)
+    ICurve.Evaluate2 over GetCurveParams3 lands on a different part of the
+    circle. Closed edges have no vertices, so they use curve samples (any
+    point on the closed curve is on the edge).
+    """
+    ends = []
+    for getter in ("GetStartVertex", "GetEndVertex"):
+        try:
+            v = call(edge, getter)
+            if v is not None:
+                ends.append([float(c) for c in call(v, "GetPoint")[:3]])
+        except Exception:
+            pass
+    samples = []
+    try:
+        params = call(edge, "GetCurveParams3")
+        u0, u1 = float(params.UMinValue), float(params.UMaxValue)
+        curve = call(edge, "GetCurve")
+        for t in (0.0, 0.37, 0.5, 0.81, 1.0):
+            res = call(curve, "Evaluate2", u0 + (u1 - u0) * t, 0)
+            samples.append([float(c) for c in res[:3]])
+    except Exception:
+        samples = []
+    if len(ends) < 2:
+        return samples[:4] if samples else ends
+    if samples:
+        first, last = samples[0], samples[-1]
+        lined_up = ((math.dist(first, ends[0]) < 1e-7 and math.dist(last, ends[1]) < 1e-7) or
+                    (math.dist(first, ends[1]) < 1e-7 and math.dist(last, ends[0]) < 1e-7))
+        if lined_up:
+            return ends + samples[1:-1]
+    return ends
+
+
+def is_face(obj):
+    try:
+        call(obj, "GetEdges")
+        call(obj, "GetSurface")
+        return True
+    except Exception:
+        return False
+
+
+def selected_edges(d, report, feat_name):
+    """Edges a fillet/chamfer was applied to (faces are expanded to their edges)."""
+    items = []
+    for attr in ("Edges", "GetEdges"):
+        try:
+            got = call(d, attr)
+            if got:
+                items = list(got)
+                break
+        except Exception:
+            pass
+    if not items:
+        try:
+            n = int(call(d, "GetFilletItemsCount"))
+            for i in range(n):
+                try:
+                    items.append(call(d, "GetFilletItemAtIndex", i + 1))
+                except Exception:
+                    items.append(call(d, "GetFilletItemAtIndex", i))
+        except Exception:
+            pass
+    if not items:
+        for attr in ("GetEntities", "GetChamferEntities"):
+            try:
+                got = call(d, attr)
+                if got:
+                    items = list(got)
+                    break
+            except Exception:
+                pass
+    edges = []
+    for it in items:
+        if it is None:
+            continue
+        if is_face(it):
+            edges += list(call(it, "GetEdges") or ())
+        else:
+            edges.append(it)
+    out = [edge_points(e) for e in edges]
+    out = [p for p in out if p]
+    if not out:
+        report.append(f"'{feat_name}': couldn't read which edges it uses")
+    return out
+
+
+def read_fillet(model, feat, report):
+    d = call(feat, "GetDefinition")
+    access_selections(d, model)   # rolls back so the original edges exist
+    try:
+        kind = FILLET_KINDS.get(int(d.Type), f"UNKNOWN_{int(d.Type)}")
+        out = {"kind": "fillet", "name": feat.Name, "filletType": kind,
+               "radius": float(d.DefaultRadius),
+               "tangentPropagation": bool(getattr(d, "PropagateToTangentFaces", True)),
+               "edges": selected_edges(d, report, feat.Name)}
+    finally:
+        call(d, "ReleaseSelectionAccess")
+    log(f"    {len(out['edges'])} edges, radius {out['radius'] * 1000:g} mm")
+    return out
+
+
+def read_chamfer(model, feat, report):
+    d = call(feat, "GetDefinition")
+    access_selections(d, model)
+    try:
+        kind = CHAMFER_KINDS.get(int(d.Type), f"UNKNOWN_{int(d.Type)}")
+        out = {"kind": "chamfer", "name": feat.Name, "chamferType": kind,
+               "edges": selected_edges(d, report, feat.Name)}
+        try:
+            out["distance1"] = float(call(d, "GetEdgeChamferDistance", 0))
+            out["distance2"] = float(call(d, "GetEdgeChamferDistance", 1))
+        except Exception:
+            pass
+        try:
+            out["angle"] = float(d.EdgeChamferAngle)
+        except Exception:
+            pass
+        try:
+            out["flip"] = bool(d.FlipDirection)
+        except Exception:
+            out["flip"] = False
+    finally:
+        call(d, "ReleaseSelectionAccess")
+    log(f"    {len(out['edges'])} edges, {kind}")
     return out
 
 
@@ -389,6 +654,10 @@ def walk_tree(app, model):
                 report.append(f"'{name}': suppressed, skipped")
             elif ftype in SILENT_TYPES:
                 pass
+            elif ftype in FILLET_TYPES:
+                items.append(read_fillet(model, feat, report))
+            elif ftype in CHAMFER_TYPES:
+                items.append(read_chamfer(model, feat, report))
             elif ftype == "RefPlane":
                 items.append(read_ref_plane(app, feat))
             elif ftype in ("ProfileFeature",):
@@ -412,7 +681,8 @@ def walk_tree(app, model):
                 items.append({"kind": "unsupported", "name": name, "swType": ftype})
         except Exception as e:
             items.append({"kind": "unsupported", "name": name, "swType": ftype, "error": str(e)})
-            report.append(f"'{name}' ({ftype}): couldn't read: {e}")
+            where = traceback.extract_tb(e.__traceback__)[-1]
+            report.append(f"'{name}' ({ftype}): couldn't read: {e} [at line {where.lineno}: {where.line}]")
             if "--debug" in sys.argv:
                 traceback.print_exc()
         feat = call(feat, "GetNextFeature")
@@ -483,7 +753,6 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    code = main()
-    if len(sys.argv) == 1 and sys.stdin and sys.stdin.isatty():
-        input("\nPress Enter to close...")
-    sys.exit(code)
+    from output_capture import capture_output_to_clipboard
+    capture_output_to_clipboard()
+    sys.exit(main())

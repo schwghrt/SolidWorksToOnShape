@@ -12,7 +12,7 @@ so that SolidWorks' Front/Top/Right planes land on Onshape's Front/Top/Right.
 
 Usage:
     python onshape_rebuild.py                                       # pick the .features.json in a dialog
-    python onshape_rebuild.py bracket.features.json                 # new document
+    python onshape_rebuild.py bracket.features.json                 # same document as last run (else new)
     python onshape_rebuild.py bracket.features.json --document-url "<Onshape URL>"
     python onshape_rebuild.py bracket.features.json --dry-run       # no API calls; writes the feature JSON
     python onshape_rebuild.py --dump-features "<Onshape Part Studio URL>"   # print a Part Studio's features
@@ -79,6 +79,24 @@ def q_ids(param_id, ids):
             "queries": [{"btType": "BTMIndividualQuery-138", "deterministicIds": list(ids)}]}
 
 
+def q_fs(param_id, expression):
+    """A query written in FeatureScript, resolved by Onshape when the feature regenerates.
+
+    Saves the separate FeatureScript call a deterministic-id lookup would cost.
+    """
+    return {"btType": "BTMParameterQueryList-148", "parameterId": param_id,
+            "queries": [{"btType": "BTMIndividualQuery-138", "queryString": f"query = {expression};"}]}
+
+
+def q_plane(param_id, found):
+    """Query for a plane found by Rebuilder.find_plane: by FeatureScript or by id."""
+    return q_fs(param_id, found["query"]) if "query" in found else q_ids(param_id, [found["id"]])
+
+
+def fs_default_plane(name):
+    return f'qCreatedBy(makeId("{name}"), EntityType.FACE)'
+
+
 def p_enum(param_id, enum_name, value):
     return {"btType": "BTMParameterEnum-145", "parameterId": param_id, "enumName": enum_name, "value": value}
 
@@ -99,7 +117,41 @@ def deg(radians: float) -> str:
     return f"{round(math.degrees(radians), 6):g} deg"
 
 
-def sketch_entities(sk: dict, frame: Frame, sw_normal: Vec):
+# ----------------------------------------------------------------------------- splines
+
+SPLINE_MODES = ("controlpoint", "interpolated", "polyline")
+
+
+def nurbs_point(degree, ctrl, knots, weights, t):
+    """Evaluate a (rational) B-spline at t with de Boor's algorithm."""
+    n = len(ctrl) - 1
+    t = min(max(t, knots[degree]), knots[n + 1])
+    k = degree
+    while k < n and t >= knots[k + 1]:
+        k += 1
+    w = weights or [1.0] * len(ctrl)
+    dim = len(ctrl[0])
+    d = [[ctrl[j][i] * w[j] for i in range(dim)] + [w[j]] for j in range(k - degree, k + 1)]
+    for r in range(1, degree + 1):
+        for j in range(degree, r - 1, -1):
+            i = j + k - degree
+            denom = knots[i + degree - r + 1] - knots[i]
+            a = 0.0 if denom == 0 else (t - knots[i]) / denom
+            d[j] = [(1 - a) * d[j - 1][c] + a * d[j][c] for c in range(dim + 1)]
+    return [d[degree][c] / d[degree][dim] for c in range(dim)]
+
+
+def spline_samples(e, count=48):
+    """Points along a spline entity (model space), from its NURBS data or its through points."""
+    if e.get("controlPoints"):
+        deg, knots = e["degree"], e["knots"]
+        t0, t1 = knots[deg], knots[len(e["controlPoints"])]
+        return [nurbs_point(deg, e["controlPoints"], knots, e.get("weights"), t0 + (t1 - t0) * i / count)
+                for i in range(count + 1)]
+    return list(e.get("through", []))
+
+
+def sketch_entities(sk: dict, frame: Frame, sw_normal: Vec, spline_mode: str = "controlpoint"):
     """Build Onshape sketch entities + coincident/horizontal/vertical constraints."""
     entities, constraints, points = [], [], []   # points: (u, v, "id.start")
     flipped = dot(sw_normal, frame.normal) < 0   # arcs turn the other way if the plane normal flipped
@@ -158,6 +210,59 @@ def sketch_entities(sk: dict, frame: Frame, sw_normal: Vec):
                              "yCenter": cy, "xDir": 1.0, "yDir": 0.0, "clockwise": False},
             })
             points += [(s[0], s[1], start_id), (t[0], t[1], end_id), (cx, cy, f"{eid}.center")]
+        elif kind == "spline":
+            n["spline"] = n.get("spline", 0) + 1
+            eid = f"spline{n['spline']}"
+            construction = e.get("construction", False)
+            mode = spline_mode
+            if mode == "controlpoint" and not e.get("controlPoints"):
+                mode = "interpolated"
+            if mode == "interpolated" and len(e.get("through") or []) < 2:
+                mode = "polyline"
+            if mode == "controlpoint":
+                deg, knots = e["degree"], e["knots"]
+                k0, k1 = knots[0], knots[-1]
+                span = (k1 - k0) or 1.0
+                norm_knots = [(k - k0) / span for k in knots]
+                uv = [frame.uv(p) for p in e["controlPoints"]]
+                geom = {"btType": "BTCurveGeometryControlPointSpline-2197", "degree": deg,
+                        "isPeriodic": False, "isRational": bool(e.get("weights")),
+                        "controlPointCount": len(uv),
+                        "controlPoints": [c for p in uv for c in p], "knots": norm_knots}
+                if e.get("weights"):
+                    geom["weights"] = list(e["weights"])
+                entities.append({"btType": "BTMSketchCurveSegment-155", "entityId": eid,
+                                 "isConstruction": construction,
+                                 "startPointId": f"{eid}.start", "endPointId": f"{eid}.end",
+                                 "startParam": norm_knots[deg], "endParam": norm_knots[len(uv)],
+                                 "geometry": geom})
+                ends = (uv[0], uv[-1])
+            elif mode == "interpolated":
+                uv = [frame.uv(p) for p in e["through"]]
+                entities.append({"btType": "BTMSketchCurveSegment-155", "entityId": eid,
+                                 "isConstruction": construction,
+                                 "startPointId": f"{eid}.start", "endPointId": f"{eid}.end",
+                                 "startParam": 0.0, "endParam": 1.0,
+                                 "geometry": {"btType": "BTCurveGeometryInterpolatedSpline-116",
+                                              "isPeriodic": False,
+                                              "interpolationPoints": [c for p in uv for c in p]}})
+                ends = (uv[0], uv[-1])
+            else:  # polyline: always accepted, close to the curve, but not a real spline
+                uv = [frame.uv(p) for p in spline_samples(e)]
+                for j, (a, b) in enumerate(zip(uv, uv[1:])):
+                    length = math.hypot(b[0] - a[0], b[1] - a[1])
+                    if length < TOL:
+                        continue
+                    lid = f"{eid}_seg{j}"
+                    entities.append({
+                        "btType": "BTMSketchCurveSegment-155", "entityId": lid, "isConstruction": construction,
+                        "startPointId": f"{lid}.start", "endPointId": f"{lid}.end",
+                        "startParam": 0.0, "endParam": length,
+                        "geometry": {"btType": "BTCurveGeometryLine-117", "pntX": a[0], "pntY": a[1],
+                                     "dirX": (b[0] - a[0]) / length, "dirY": (b[1] - a[1]) / length}})
+                    points += [(a[0], a[1], f"{lid}.start"), (b[0], b[1], f"{lid}.end")]
+                continue
+            points += [(ends[0][0], ends[0][1], f"{eid}.start"), (ends[1][0], ends[1][1], f"{eid}.end")]
         elif kind == "point":
             eid = next_id("point")
             x, y = frame.uv(e["at"])
@@ -241,6 +346,58 @@ def fs_sketch_edge(feature_id, entity_id):
 }}"""
 
 
+def fs_find_edges(point_sets):
+    """For each SolidWorks edge (a list of points on it), find the matching Onshape solid edge.
+
+    First the exact test (edges passing through every point). If none do, the
+    solid edge whose farthest sample point is closest wins, as long as that is
+    within 0.05 mm. Each result says how far off the match was.
+    """
+    sets = ", ".join("[" + ", ".join(fs_vec(p) for p in pts) + "]" for pts in point_sets)
+    return f"""function(context is Context, queries is map)
+{{
+    var solidEdges = qOwnedByBody(qAllModifiableSolidBodies(), EntityType.EDGE);
+    var allEdges = evaluateQuery(context, solidEdges);
+    var out = [];
+    for (var pts in [{sets}])
+    {{
+        var q = solidEdges;
+        for (var p in pts)
+        {{
+            q = qContainsPoint(q, p * meter);
+        }}
+        var exact = evaluateQuery(context, q);
+        if (size(exact) > 0)
+        {{
+            out = append(out, {{ "ids" : transientQueriesToStrings(exact), "gap" : 0 }});
+            continue;
+        }}
+        var best = undefined;
+        var bestGap = 1e9;
+        for (var e in allEdges)
+        {{
+            var worst = 0;
+            for (var p in pts)
+            {{
+                var d = evDistance(context, {{ "side0" : e, "side1" : p * meter }}).distance / meter;
+                if (d > worst)
+                    worst = d;
+            }}
+            if (worst < bestGap)
+            {{
+                bestGap = worst;
+                best = e;
+            }}
+        }}
+        if (best != undefined && bestGap < 5e-5)
+            out = append(out, {{ "ids" : [transientQueriesToStrings(best)], "gap" : bestGap }});
+        else
+            out = append(out, {{ "ids" : [], "gap" : bestGap }});
+    }}
+    return out;
+}}"""
+
+
 # ----------------------------------------------------------------------------- backends
 
 class LiveBackend:
@@ -255,6 +412,9 @@ class LiveBackend:
     def fs(self, script):
         return self.c.eval_featurescript(self.did, self.wid, self.eid, script)
 
+    def delete(self, fid):
+        self.c.delete_feature(self.did, self.wid, self.eid, fid)
+
 
 class DryRunBackend:
     """No network: records the features and fakes the lookups Onshape would answer."""
@@ -268,11 +428,16 @@ class DryRunBackend:
         self.features.append({"featureId": fid, **feature})
         return fid, "DRY_RUN"
 
+    def delete(self, fid):
+        self.features = [f for f in self.features if f["featureId"] != fid]
+
     def fs(self, script):
         if "evPlane" in script:
             return "PLANE"   # handled by caller in dry-run
         if "qSketchRegion" in script:
             return ["REGIONS"]
+        if "qContainsPoint" in script:
+            return [{"ids": ["EDGE"], "gap": 0} for _ in range(script.count("[vector("))]
         return ["EDGE"]
 
 
@@ -285,6 +450,7 @@ class Rebuilder:
         self.plane_fids = []      # Onshape feature ids of planes we created
         self.local_planes = {}    # name -> frame dict (for dry-run lookup)
         self.has_body = False
+        self.spline_mode = "controlpoint"
         self.log, self.problems = [], []
 
     def note(self, msg):
@@ -293,8 +459,11 @@ class Rebuilder:
 
     # planes -------------------------------------------------------------
     def find_plane(self, origin, normal):
+        for name, fr in DEFAULT_PLANES.items():   # known frames: no Onshape call needed
+            if coplanar(origin, normal, fr):
+                return {"query": fs_default_plane(name), **fr}
         if self.dry:
-            for name, fr in list(DEFAULT_PLANES.items()) + list(self.local_planes.items()):
+            for name, fr in self.local_planes.items():
                 if coplanar(origin, normal, fr):
                     return {"id": f"<{name}>", **fr}
             return {"id": "<face>", "origin": origin, "normal": normal, "x": perpendicular(normal)}
@@ -309,7 +478,7 @@ class Rebuilder:
                 if not isinstance(base, dict):
                     raise OnshapeError(f"unexpected plane lookup result: {str(base)[:300]}")
                 feat = {"btType": "BTMFeature-134", "featureType": "cPlane", "name": name, "parameters": [
-                    q_ids("entities", [base["id"]]),
+                    q_plane("entities", base),
                     p_enum("cplaneType", "CPlaneType", "OFFSET"),
                     p_qty("offset", mm(abs(offset))),
                     p_bool("oppositeDirection", offset < 0),
@@ -346,29 +515,51 @@ class Rebuilder:
         if not isinstance(found, dict):
             raise OnshapeError(f"unexpected plane lookup result: {str(found)[:300]}")
         frame = Frame(found["origin"], found["normal"], found["x"])
-        model_entities = [{**e, **{k: sw_to_onshape(e[k]) for k in ("start", "end", "center", "at") if k in e}}
+        model_entities = [{**e,
+                           **{k: sw_to_onshape(e[k]) for k in ("start", "end", "center", "at") if k in e},
+                           **{k: [sw_to_onshape(p) for p in e[k]] for k in ("through", "controlPoints")
+                              if e.get(k)}}
                           for e in it["entities"]]
-        entities, constraints = sketch_entities({"entities": model_entities}, frame, normal)
-        feat = {"btType": "BTMSketch-151", "featureType": "newSketch", "name": it["name"],
-                "parameters": [q_ids("sketchPlane", [found["id"]])],
-                "entities": entities, "constraints": constraints}
-        fid, status = self.b.add(feat)
+        has_spline = any(e["type"] == "spline" for e in model_entities)
+        modes = SPLINE_MODES[SPLINE_MODES.index(self.spline_mode):] if has_spline else (self.spline_mode,)
+        fid = status = None
+        for mode in modes:
+            entities, constraints = sketch_entities({"entities": model_entities}, frame, normal, mode)
+            feat = {"btType": "BTMSketch-151", "featureType": "newSketch", "name": it["name"],
+                    "parameters": [q_plane("sketchPlane", found)],
+                    "entities": entities, "constraints": constraints}
+            try:
+                fid, status = self.b.add(feat)
+            except OnshapeError as e:
+                if mode == modes[-1]:
+                    raise
+                print(f"    Onshape rejected the {mode} spline format ({str(e)[:120]}); trying the next one")
+                continue
+            if has_spline and status in ("ERROR", "WARNING") and mode != modes[-1]:
+                print(f"    the {mode} spline format gave a sketch {status.lower()}; trying the next one")
+                self.b.delete(fid)
+                continue
+            if has_spline and mode != self.spline_mode:
+                self.note(f"Splines are rebuilt as {'interpolated splines' if mode == 'interpolated' else 'many short lines'} "
+                          f"(Onshape didn't accept the exact format)")
+            if has_spline:
+                self.spline_mode = mode
+            break
         lines = []
         for src, ent in zip([e for e in model_entities if e["type"] == "line"],
                             [e for e in entities if e["entityId"].startswith("line")]):
             lines.append((src["start"], src["end"], ent["entityId"]))
-        self.sketches[it["name"]] = {"featureId": fid, "frame": frame, "swNormal": normal, "lines": lines}
+        self.sketches[it["name"]] = {"featureId": fid, "frame": frame, "swNormal": normal, "lines": lines,
+                                     "skipped": it.get("skipped", [])}
         self.log.append((it["name"], "sketch", status))
         skipped = it.get("skipped", [])
         for kind in sorted(set(skipped)):
             n = skipped.count(kind)
             self.note(f"Sketch '{it['name']}': {n} {kind} item{'s' if n > 1 else ''} not supported yet")
 
-    def regions(self, sk):
-        ids = self.b.fs(fs_sketch_regions(sk["featureId"]))
-        if not ids:
-            return []
-        return [i for i in (ids if isinstance(ids, list) else [ids]) if i]
+    def regions(self, param_id, sk):
+        """The sketch's closed regions, resolved by Onshape inside the feature (no extra call)."""
+        return q_fs(param_id, f'qSketchRegion(makeId("{sk["featureId"]}"), true)')
 
     def operation(self, it):
         if it["operation"] == "REMOVE":
@@ -398,15 +589,10 @@ class Rebuilder:
             direction = scale(direction, -1)
         opposite = dot(direction, sk["frame"].normal) < 0
 
-        regions = self.regions(sk)
-        if not regions:
-            self.note(f"Extrude '{it['name']}': sketch '{it['sketch']}' has no closed profile here "
-                      f"(its skipped items probably formed it), skipped")
-            return
         params = [
             p_enum("bodyType", "ExtendedToolBodyType", "SOLID"),
             p_enum("operationType", "NewBodyOperationType", self.operation(it)),
-            q_ids("entities", regions),
+            self.regions("entities", sk),
             p_bool("oppositeDirection", opposite),
         ]
         end = d1["end"]
@@ -436,6 +622,9 @@ class Rebuilder:
         fid, status = self.b.add({"btType": "BTMFeature-134", "featureType": "extrude",
                                   "name": it["name"], "parameters": params})
         self.log.append((it["name"], "extrude", status))
+        if status == "ERROR" and sk.get("skipped"):
+            self.note(f"Extrude '{it['name']}': sketch '{it['sketch']}' may have no closed profile here "
+                      f"(its skipped {', '.join(sorted(set(sk['skipped'])))} probably formed it)")
 
     # revolve ------------------------------------------------------------
     def do_revolve(self, it):
@@ -460,15 +649,13 @@ class Rebuilder:
         if not axis_fid:
             self.note(f"Revolve '{it['name']}': couldn't find its axis line in the rebuilt sketches, skipped")
             return
-        edge = self.b.fs(fs_sketch_edge(axis_fid, axis_eid))
-        edge_ids = edge if isinstance(edge, list) else [edge]
 
         rtype, a1, a2 = it["type"], it["angle1"], it["angle2"]
         params = [
             p_enum("bodyType", "ExtendedToolBodyType", "SOLID"),
             p_enum("operationType", "NewBodyOperationType", self.operation(it)),
-            q_ids("entities", self.regions(sk)),
-            q_ids("axis", edge_ids),
+            self.regions("entities", sk),
+            q_fs("axis", f'sketchEntityQuery(makeId("{axis_fid}"), EntityType.EDGE, "{axis_eid}")'),
             p_bool("oppositeDirection", bool(it.get("reverse"))),
         ]
         if rtype == "ONE_DIRECTION" and abs(a1 - 2 * math.pi) < 1e-9:
@@ -489,10 +676,80 @@ class Rebuilder:
                                   "name": it["name"], "parameters": params})
         self.log.append((it["name"], "revolve", status))
 
+    # fillets and chamfers -----------------------------------------------
+    def match_edges(self, it):
+        point_sets = [[sw_to_onshape(p) for p in pts] for pts in it.get("edges", [])]
+        if not point_sets:
+            self.note(f"{it['kind'].title()} '{it['name']}': no edges were read from SolidWorks, skipped")
+            return None
+        found = self.b.fs(fs_find_edges(point_sets)) or []
+        ids, missing, gaps = [], 0, []
+        for match in found:
+            if not isinstance(match, dict):
+                match = {"ids": match if isinstance(match, list) else [match], "gap": 0}
+            got = [m for m in (match.get("ids") or []) if m]
+            gap = float(match.get("gap") or 0)
+            if got:
+                ids += got
+                if gap > 0:
+                    gaps.append(gap)
+            else:
+                missing += 1
+                gaps.append(gap)
+        ids = list(dict.fromkeys(ids))
+        if gaps:
+            print(f"    edge match: closest misses {', '.join(f'{g * 1000:.4f} mm' for g in gaps)}")
+        if missing:
+            self.note(f"{it['kind'].title()} '{it['name']}': {missing} of {len(point_sets)} edges not found in Onshape "
+                      f"(nearest edge was {max(gaps) * 1000:.3f} mm away)")
+        if not ids:
+            self.note(f"{it['kind'].title()} '{it['name']}': none of its edges were found, skipped")
+            return None
+        return ids
+
+    def do_fillet(self, it):
+        if it.get("filletType") != "CONSTANT":
+            self.note(f"Fillet '{it['name']}': {it.get('filletType')} fillets aren't supported yet, skipped")
+            return
+        ids = self.match_edges(it)
+        if not ids:
+            return
+        params = [q_ids("entities", ids), p_qty("radius", mm(it["radius"])),
+                  p_bool("tangentPropagation", it.get("tangentPropagation", True))]
+        fid, status = self.b.add({"btType": "BTMFeature-134", "featureType": "fillet",
+                                  "name": it["name"], "parameters": params})
+        self.log.append((it["name"], "fillet", status))
+
+    def do_chamfer(self, it):
+        kind = it.get("chamferType")
+        ids = self.match_edges(it) if kind in ("EQUAL_DISTANCE", "DISTANCE_DISTANCE", "ANGLE_DISTANCE") else None
+        if kind not in ("EQUAL_DISTANCE", "DISTANCE_DISTANCE", "ANGLE_DISTANCE"):
+            self.note(f"Chamfer '{it['name']}': {kind} chamfers aren't supported yet, skipped")
+            return
+        if not ids:
+            return
+        d1, d2 = it.get("distance1", 0.0), it.get("distance2", 0.0)
+        params = [q_ids("entities", ids), p_bool("tangentPropagation", True)]
+        if kind == "EQUAL_DISTANCE" or (kind == "DISTANCE_DISTANCE" and abs(d1 - d2) < 1e-12):
+            params += [p_enum("chamferType", "ChamferType", "EQUAL_OFFSETS"), p_qty("width", mm(d1))]
+        elif kind == "DISTANCE_DISTANCE":
+            params += [p_enum("chamferType", "ChamferType", "TWO_OFFSETS"), p_qty("width1", mm(d1)),
+                       p_qty("width2", mm(d2)), p_bool("oppositeDirection", it.get("flip", False))]
+            self.note(f"Chamfer '{it['name']}': unequal distances; check they're on the right faces")
+        else:
+            params += [p_enum("chamferType", "ChamferType", "OFFSET_ANGLE"), p_qty("width", mm(d1)),
+                       p_qty("angle", deg(it.get("angle", math.pi / 4))),
+                       p_bool("oppositeDirection", it.get("flip", False))]
+            self.note(f"Chamfer '{it['name']}': distance-angle; check the distance is on the right face")
+        fid, status = self.b.add({"btType": "BTMFeature-134", "featureType": "chamfer",
+                                  "name": it["name"], "parameters": params})
+        self.log.append((it["name"], "chamfer", status))
+
     # driver -------------------------------------------------------------
     def run(self, data):
         handlers = {"plane": self.do_plane, "sketch": self.do_sketch,
-                    "extrude": self.do_extrude, "revolve": self.do_revolve}
+                    "extrude": self.do_extrude, "revolve": self.do_revolve,
+                    "fillet": self.do_fillet, "chamfer": self.do_chamfer}
         for it in data["features"]:
             kind = it["kind"]
             if kind == "unsupported":
@@ -551,8 +808,8 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(description="Rebuild a SolidWorks feature tree (from sw_extract.py) in Onshape.")
     p.add_argument("json", type=Path, nargs="?", help="Feature JSON written by sw_extract.py")
     p.add_argument("--document-url", help="Onshape document or Part Studio URL to build into "
-                                          "(default: a new document)")
-    p.add_argument("--new-document", metavar="NAME", help="Name for the new document")
+                                          "(default: the document from the last run, else a new one)")
+    p.add_argument("--new-document", metavar="NAME", help="Always create a new document, with this name")
     p.add_argument("--dry-run", action="store_true", help="Don't call Onshape; write the feature JSON instead")
     p.add_argument("--dump-features", metavar="URL", help="Print the features of an Onshape Part Studio and exit")
     args = p.parse_args(argv)
@@ -591,6 +848,10 @@ def main(argv=None) -> int:
             return 0
 
         c = client_from_env()
+        state_path = args.json.with_name(args.json.name.replace(".features.json", "") + ".onshape.json")
+        name = Path(data.get("source", "Part")).stem
+        replace_eid = None   # the previous rebuild's Part Studio, deleted once the new one is built
+        did = None
         if args.document_url:
             m = DOC_URL_RE.search(args.document_url)
             if not m:
@@ -598,21 +859,38 @@ def main(argv=None) -> int:
                 return 2
             did, wid, eid = m.groups()
             eid = eid or c.first_part_studio(did, wid)
-        else:
-            name = args.new_document or Path(data.get("source", "Part")).stem
+        elif not args.new_document and state_path.is_file():
+            # Rebuild into the same document as last time: a fresh Part Studio replaces the old one.
+            try:
+                prev = json.loads(state_path.read_text())
+                print(f"Rebuilding in the same Onshape document as last time ({prev['url']})...")
+                eid = c.create_part_studio(prev["did"], prev["wid"], name)
+                did, wid, replace_eid = prev["did"], prev["wid"], prev["eid"]
+            except (OnshapeError, KeyError, ValueError) as e:
+                print(f"  couldn't use it ({str(e)[:200]}); creating a new document instead")
+        if did is None and not args.document_url:
+            name = args.new_document or name
             print(f"Creating document '{name}'...")
             did, wid = c.create_document(name)
             eid = c.first_part_studio(did, wid)
 
         rb = Rebuilder(LiveBackend(c, did, wid, eid))
         rb.run(data)
+        if replace_eid and replace_eid != eid:
+            try:
+                c.delete_element(did, wid, replace_eid)
+            except OnshapeError as e:
+                rb.note(f"Couldn't delete the previous Part Studio: {str(e)[:200]}")
+        if not args.document_url:
+            state_path.write_text(json.dumps({"did": did, "wid": wid, "eid": eid,
+                                              "url": c.document_url(did, wid, eid)}, indent=2))
 
         report = [f"Rebuild of {data.get('source')}", f"Onshape: {c.document_url(did, wid, eid)}", ""]
         try:
             report += compare_mass(data.get("massProperties") or {}, c.mass_properties(did, wid, eid))
         except OnshapeError as e:
             report.append(f"Couldn't read Onshape mass properties: {e}")
-        report += ["", f"{len(rb.log)} features built."]
+        report += ["", f"{len(rb.log)} features built, using {c.calls} Onshape API calls."]
         if rb.problems:
             report += ["Needs attention:"] + [f"  - {x}" for x in rb.problems]
         report_path = args.json.with_name(args.json.name.replace(".features.json", "") + ".rebuild-report.txt")
@@ -626,7 +904,6 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    code = main()
-    if len(sys.argv) == 1 and sys.stdin and sys.stdin.isatty():
-        input("\nPress Enter to close...")
-    sys.exit(code)
+    from output_capture import capture_output_to_clipboard
+    capture_output_to_clipboard()
+    sys.exit(main())
