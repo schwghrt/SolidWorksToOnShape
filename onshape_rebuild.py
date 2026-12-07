@@ -227,6 +227,7 @@ def sketch_entities(sk: dict, frame: Frame, sw_normal: Vec, spline_mode: str = "
                 uv = [frame.uv(p) for p in e["controlPoints"]]
                 geom = {"btType": "BTCurveGeometryControlPointSpline-2197", "degree": deg,
                         "isPeriodic": False, "isRational": bool(e.get("weights")),
+                        "controlPointCount": len(uv),
                         "controlPoints": [c for p in uv for c in p], "knots": norm_knots}
                 if e.get("weights"):
                     geom["weights"] = list(e["weights"])
@@ -534,8 +535,8 @@ class Rebuilder:
                     raise
                 print(f"    Onshape rejected the {mode} spline format ({str(e)[:120]}); trying the next one")
                 continue
-            if has_spline and status == "ERROR" and mode != modes[-1]:
-                print(f"    the {mode} spline format gave a sketch error; trying the next one")
+            if has_spline and status in ("ERROR", "WARNING") and mode != modes[-1]:
+                print(f"    the {mode} spline format gave a sketch {status.lower()}; trying the next one")
                 self.b.delete(fid)
                 continue
             if has_spline and mode != self.spline_mode:
