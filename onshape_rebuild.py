@@ -241,6 +241,26 @@ def fs_sketch_edge(feature_id, entity_id):
 }}"""
 
 
+def fs_find_edges(point_sets):
+    """For each SolidWorks edge (a list of points on it), the solid edges in Onshape through all its points."""
+    sets = ", ".join("[" + ", ".join(fs_vec(p) for p in pts) + "]" for pts in point_sets)
+    return f"""function(context is Context, queries is map)
+{{
+    var solidEdges = qOwnedByBody(qAllModifiableSolidBodies(), EntityType.EDGE);
+    var out = [];
+    for (var pts in [{sets}])
+    {{
+        var q = solidEdges;
+        for (var p in pts)
+        {{
+            q = qContainsPoint(q, p * meter);
+        }}
+        out = append(out, transientQueriesToStrings(evaluateQuery(context, q)));
+    }}
+    return out;
+}}"""
+
+
 # ----------------------------------------------------------------------------- backends
 
 class LiveBackend:
@@ -273,6 +293,8 @@ class DryRunBackend:
             return "PLANE"   # handled by caller in dry-run
         if "qSketchRegion" in script:
             return ["REGIONS"]
+        if "qContainsPoint" in script:
+            return [["EDGE"] for _ in range(script.count("[vector("))]
         return ["EDGE"]
 
 
@@ -489,10 +511,72 @@ class Rebuilder:
                                   "name": it["name"], "parameters": params})
         self.log.append((it["name"], "revolve", status))
 
+    # fillets and chamfers -----------------------------------------------
+    def match_edges(self, it):
+        point_sets = [[sw_to_onshape(p) for p in pts] for pts in it.get("edges", [])]
+        if not point_sets:
+            self.note(f"{it['kind'].title()} '{it['name']}': no edges were read from SolidWorks, skipped")
+            return None
+        found = self.b.fs(fs_find_edges(point_sets)) or []
+        ids, missing = [], 0
+        for match in found:
+            match = match if isinstance(match, list) else [match]
+            match = [m for m in match if m]
+            if match:
+                ids += match
+            else:
+                missing += 1
+        ids = list(dict.fromkeys(ids))
+        if missing:
+            self.note(f"{it['kind'].title()} '{it['name']}': {missing} of {len(point_sets)} edges not found in Onshape")
+        if not ids:
+            self.note(f"{it['kind'].title()} '{it['name']}': none of its edges were found, skipped")
+            return None
+        return ids
+
+    def do_fillet(self, it):
+        if it.get("filletType") != "CONSTANT":
+            self.note(f"Fillet '{it['name']}': {it.get('filletType')} fillets aren't supported yet, skipped")
+            return
+        ids = self.match_edges(it)
+        if not ids:
+            return
+        params = [q_ids("entities", ids), p_qty("radius", mm(it["radius"])),
+                  p_bool("tangentPropagation", it.get("tangentPropagation", True))]
+        fid, status = self.b.add({"btType": "BTMFeature-134", "featureType": "fillet",
+                                  "name": it["name"], "parameters": params})
+        self.log.append((it["name"], "fillet", status))
+
+    def do_chamfer(self, it):
+        kind = it.get("chamferType")
+        ids = self.match_edges(it) if kind in ("EQUAL_DISTANCE", "DISTANCE_DISTANCE", "ANGLE_DISTANCE") else None
+        if kind not in ("EQUAL_DISTANCE", "DISTANCE_DISTANCE", "ANGLE_DISTANCE"):
+            self.note(f"Chamfer '{it['name']}': {kind} chamfers aren't supported yet, skipped")
+            return
+        if not ids:
+            return
+        d1, d2 = it.get("distance1", 0.0), it.get("distance2", 0.0)
+        params = [q_ids("entities", ids), p_bool("tangentPropagation", True)]
+        if kind == "EQUAL_DISTANCE" or (kind == "DISTANCE_DISTANCE" and abs(d1 - d2) < 1e-12):
+            params += [p_enum("chamferType", "ChamferType", "EQUAL_OFFSETS"), p_qty("width", mm(d1))]
+        elif kind == "DISTANCE_DISTANCE":
+            params += [p_enum("chamferType", "ChamferType", "TWO_OFFSETS"), p_qty("width1", mm(d1)),
+                       p_qty("width2", mm(d2)), p_bool("oppositeDirection", it.get("flip", False))]
+            self.note(f"Chamfer '{it['name']}': unequal distances; check they're on the right faces")
+        else:
+            params += [p_enum("chamferType", "ChamferType", "OFFSET_ANGLE"), p_qty("width", mm(d1)),
+                       p_qty("angle", deg(it.get("angle", math.pi / 4))),
+                       p_bool("oppositeDirection", it.get("flip", False))]
+            self.note(f"Chamfer '{it['name']}': distance-angle; check the distance is on the right face")
+        fid, status = self.b.add({"btType": "BTMFeature-134", "featureType": "chamfer",
+                                  "name": it["name"], "parameters": params})
+        self.log.append((it["name"], "chamfer", status))
+
     # driver -------------------------------------------------------------
     def run(self, data):
         handlers = {"plane": self.do_plane, "sketch": self.do_sketch,
-                    "extrude": self.do_extrude, "revolve": self.do_revolve}
+                    "extrude": self.do_extrude, "revolve": self.do_revolve,
+                    "fillet": self.do_fillet, "chamfer": self.do_chamfer}
         for it in data["features"]:
             kind = it["kind"]
             if kind == "unsupported":

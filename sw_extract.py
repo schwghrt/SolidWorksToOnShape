@@ -10,8 +10,9 @@ onshape_rebuild.py turns into native Onshape features.
 All coordinates are written in the part's model space, in meters, so the
 rebuilder never needs to know SolidWorks' sketch coordinate conventions.
 
-Stage 1 reads: reference planes, sketches (lines, arcs, circles, points,
-construction geometry), boss/cut extrudes and boss/cut revolves. Anything
+It reads: reference planes, sketches (lines, arcs, circles, points,
+construction geometry), boss/cut extrudes, boss/cut revolves, constant-radius
+fillets and chamfers. Anything
 else is recorded as "unsupported" with its type, so the rebuild report can
 list it.
 
@@ -50,6 +51,10 @@ REVOLVE_TYPES = {0: "ONE_DIRECTION", 1: "MID_PLANE", 2: "TWO_DIRECTIONS"}  # swR
 # Boss vs cut is read from IExtrudeFeatureData2.IsBossFeature; this map is only a fallback.
 EXTRUDE_TYPES = {"Extrusion": "ADD", "Boss": "ADD", "Cut": "REMOVE", "ICE": "REMOVE"}
 REVOLVE_TYPES_BY_NAME = {"Revolution": "ADD", "RevCut": "REMOVE"}
+FILLET_TYPES = {"Fillet"}
+CHAMFER_TYPES = {"Chamfer"}
+FILLET_KINDS = {0: "CONSTANT", 1: "VARIABLE", 2: "FACE", 3: "FULL_ROUND"}          # swSimpleFilletType_e
+CHAMFER_KINDS = {1: "ANGLE_DISTANCE", 2: "DISTANCE_DISTANCE", 3: "VERTEX", 4: "EQUAL_DISTANCE"}  # swChamferType_e
 
 # Tree items that carry no geometry and are skipped silently
 SILENT_TYPES = {
@@ -358,6 +363,128 @@ def read_revolve(app, model, feat, operation, report):
     return out
 
 
+# --------------------------------------------------------------------------- edges (fillets, chamfers)
+
+def edge_points(edge):
+    """A few points on an edge in model space (meters): its ends and middle.
+
+    Onshape finds the same edge again by looking for the edge that passes
+    through all of them.
+    """
+    pts = []
+    try:
+        params = call(edge, "GetCurveParams3")
+        u0, u1 = float(params.UMinValue), float(params.UMaxValue)
+        curve = call(edge, "GetCurve")
+        for t in (0.0, 0.37, 0.5, 0.81):   # off-center samples so closed edges get distinct points
+            res = call(curve, "Evaluate2", u0 + (u1 - u0) * t, 0)
+            pts.append([float(c) for c in res[:3]])
+    except Exception:
+        for getter in ("GetStartVertex", "GetEndVertex"):
+            try:
+                v = call(edge, getter)
+                if v is not None:
+                    pts.append([float(c) for c in call(v, "GetPoint")[:3]])
+            except Exception:
+                pass
+    return pts
+
+
+def is_face(obj):
+    try:
+        call(obj, "GetEdges")
+        call(obj, "GetSurface")
+        return True
+    except Exception:
+        return False
+
+
+def selected_edges(d, report, feat_name):
+    """Edges a fillet/chamfer was applied to (faces are expanded to their edges)."""
+    items = []
+    for attr in ("Edges", "GetEdges"):
+        try:
+            got = call(d, attr)
+            if got:
+                items = list(got)
+                break
+        except Exception:
+            pass
+    if not items:
+        try:
+            n = int(call(d, "GetFilletItemsCount"))
+            for i in range(n):
+                try:
+                    items.append(call(d, "GetFilletItemAtIndex", i + 1))
+                except Exception:
+                    items.append(call(d, "GetFilletItemAtIndex", i))
+        except Exception:
+            pass
+    if not items:
+        for attr in ("GetEntities", "GetChamferEntities"):
+            try:
+                got = call(d, attr)
+                if got:
+                    items = list(got)
+                    break
+            except Exception:
+                pass
+    edges = []
+    for it in items:
+        if it is None:
+            continue
+        if is_face(it):
+            edges += list(call(it, "GetEdges") or ())
+        else:
+            edges.append(it)
+    out = [edge_points(e) for e in edges]
+    out = [p for p in out if p]
+    if not out:
+        report.append(f"'{feat_name}': couldn't read which edges it uses")
+    return out
+
+
+def read_fillet(model, feat, report):
+    d = call(feat, "GetDefinition")
+    call(d, "AccessSelections", model, None)   # rolls back so the original edges exist
+    try:
+        kind = FILLET_KINDS.get(int(d.Type), f"UNKNOWN_{int(d.Type)}")
+        out = {"kind": "fillet", "name": feat.Name, "filletType": kind,
+               "radius": float(d.DefaultRadius),
+               "tangentPropagation": bool(getattr(d, "PropagateToTangentFaces", True)),
+               "edges": selected_edges(d, report, feat.Name)}
+    finally:
+        call(d, "ReleaseSelectionAccess")
+    log(f"    {len(out['edges'])} edges, radius {out['radius'] * 1000:g} mm")
+    return out
+
+
+def read_chamfer(model, feat, report):
+    d = call(feat, "GetDefinition")
+    call(d, "AccessSelections", model, None)
+    try:
+        kind = CHAMFER_KINDS.get(int(d.Type), f"UNKNOWN_{int(d.Type)}")
+        out = {"kind": "chamfer", "name": feat.Name, "chamferType": kind,
+               "edges": selected_edges(d, report, feat.Name)}
+        try:
+            out["distance1"] = float(call(d, "GetEdgeChamferDistance", 0))
+            out["distance2"] = float(call(d, "GetEdgeChamferDistance", 1))
+        except Exception:
+            pass
+        try:
+            out["angle"] = float(d.EdgeChamferAngle)
+        except Exception:
+            pass
+        try:
+            out["flip"] = bool(d.FlipDirection)
+        except Exception:
+            out["flip"] = False
+    finally:
+        call(d, "ReleaseSelectionAccess")
+    log(f"    {len(out['edges'])} edges, {kind}")
+    return out
+
+
 def read_ref_plane(app, feat):
     plane = call(feat, "GetSpecificFeature2")
     xf = Xform(app, plane.Transform)
@@ -389,6 +516,10 @@ def walk_tree(app, model):
                 report.append(f"'{name}': suppressed, skipped")
             elif ftype in SILENT_TYPES:
                 pass
+            elif ftype in FILLET_TYPES:
+                items.append(read_fillet(model, feat, report))
+            elif ftype in CHAMFER_TYPES:
+                items.append(read_chamfer(model, feat, report))
             elif ftype == "RefPlane":
                 items.append(read_ref_plane(app, feat))
             elif ftype in ("ProfileFeature",):

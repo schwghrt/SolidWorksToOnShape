@@ -7,7 +7,7 @@ It works in two steps:
 1. **`sw_extract.py`** runs on a Windows PC with SolidWorks installed. It opens the part through the SolidWorks API, reads the feature tree in order, and saves it as `<part>.features.json` in the same folder as the part.
 2. **`onshape_rebuild.py`** reads that file and adds each feature to an Onshape Part Studio through the Onshape REST API, with the same names and order. At the end it compares Onshape's volume and surface area with SolidWorks' numbers and writes `<part>.rebuild-report.txt`.
 
-## What's supported (stage 1)
+## What's supported
 
 | SolidWorks | Onshape |
 |---|---|
@@ -15,8 +15,10 @@ It works in two steps:
 | Sketches: lines, arcs, circles, points, construction geometry | Sketch, with coincident, horizontal and vertical constraints |
 | Boss-Extrude / Cut-Extrude: blind, through all, up to next, mid plane, both directions, draft | Extrude (new / add / remove) |
 | Revolved Boss / Revolved Cut about a sketch line | Revolve (full, one direction, symmetric, two directions) |
+| Constant-radius fillets on edges or faces | Fillet (edges found in Onshape by points sampled on each SolidWorks edge) |
+| Chamfers: equal distance, distance-distance, angle-distance | Chamfer |
 
-Everything else (fillets, chamfers, shells, Hole Wizard, patterns, mirrors, sweeps, lofts, splines, sketch dimensions) is skipped and listed in the report. Those come in later stages.
+Everything else (variable/face/full-round fillets, vertex chamfers, shells, Hole Wizard, patterns, mirrors, sweeps, lofts, splines, sketch dimensions) is skipped and listed in the report. Those come in later stages.
 
 The part is rotated so SolidWorks' Front, Top and Right planes land on Onshape's Front, Top and Right planes (SolidWorks is Y-up, Onshape is Z-up).
 

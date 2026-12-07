@@ -55,7 +55,8 @@ def test_dry_run_sample():
     r = rb.Rebuilder(backend, dry_run=True)
     r.run(json.loads(SAMPLE.read_text()))
     feats = {f["name"]: f for f in backend.features}
-    assert list(feats) == ["Sketch1", "Boss-Extrude1", "Sketch2", "Cut-Extrude1", "Plane1", "Sketch3", "Revolve1"]
+    assert list(feats) == ["Sketch1", "Boss-Extrude1", "Sketch2", "Cut-Extrude1", "Plane1", "Sketch3", "Revolve1",
+                           "Fillet1", "Chamfer1"]
     assert params(feats["Sketch1"])["sketchPlane"] == ["<Front>"]
     boss, cut = params(feats["Boss-Extrude1"]), params(feats["Cut-Extrude1"])
     assert boss["operationType"] == "NEW" and boss["depth"] == "10 mm" and boss["oppositeDirection"] is False
@@ -65,7 +66,11 @@ def test_dry_run_sample():
     assert params(feats["Sketch3"])["sketchPlane"] == ["<Plane1>"]
     rev = params(feats["Revolve1"])
     assert rev["revolveType"] == "FULL" and rev["operationType"] == "ADD"
-    assert any("Fillet1" in p for p in r.problems)
+    fil = params(feats["Fillet1"])
+    assert fil["radius"] == "2 mm" and fil["entities"] == ["EDGE"]
+    ch = params(feats["Chamfer1"])
+    assert ch["chamferType"] == "EQUAL_OFFSETS" and ch["width"] == "1 mm" and ch["entities"] == ["EDGE"]
+    assert "VarFillet" not in feats and any("VarFillet" in p for p in r.problems)
 
 
 def test_fs_value_parsing():
@@ -105,3 +110,9 @@ def test_misread_base_extrude_is_fixed_before_direction_is_chosen():
     rb.Rebuilder(backend, dry_run=True).run(data)
     p = params(next(f for f in backend.features if f["name"] == "Boss-Extrude1"))
     assert p["operationType"] == "NEW" and p["oppositeDirection"] is False
+
+
+def test_edge_lookup_script_lists_points_in_onshape_coordinates():
+    script = rb.fs_find_edges([[rb.sw_to_onshape([0.0, 0.0, 0.01]), rb.sw_to_onshape([0.1, 0.0, 0.01])]])
+    assert "vector(0.0, -0.01, 0.0)" in script and "vector(0.1, -0.01, 0.0)" in script
+    assert "qAllModifiableSolidBodies" in script and "qContainsPoint" in script

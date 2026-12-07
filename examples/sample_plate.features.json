@@ -4,43 +4,409 @@
   "source": "sample_plate.SLDPRT",
   "extractedAt": "2026-12-04T15:00:00+00:00",
   "units": "meters, radians",
-  "massProperties": {"volume": 5.7172566e-05, "surfaceArea": 0.0},
+  "massProperties": {
+    "volume": 5.7172566e-05,
+    "surfaceArea": 0.0
+  },
   "features": [
-    {"kind": "plane", "name": "Front Plane", "origin": [0,0,0], "normal": [0,0,1], "xDir": [1,0,0]},
-    {"kind": "plane", "name": "Top Plane", "origin": [0,0,0], "normal": [0,1,0], "xDir": [1,0,0]},
-    {"kind": "plane", "name": "Right Plane", "origin": [0,0,0], "normal": [1,0,0], "xDir": [0,0,-1]},
-    {"kind": "sketch", "name": "Sketch1",
-     "plane": {"origin": [0,0,0], "normal": [0,0,1], "xDir": [1,0,0]},
-     "entities": [
-       {"type": "line", "construction": false, "start": [0,0,0], "end": [0.1,0,0]},
-       {"type": "line", "construction": false, "start": [0.1,0,0], "end": [0.1,0.06,0]},
-       {"type": "line", "construction": false, "start": [0.1,0.06,0], "end": [0,0.06,0]},
-       {"type": "line", "construction": false, "start": [0,0.06,0], "end": [0,0,0]}
-     ], "skipped": []},
-    {"kind": "extrude", "name": "Boss-Extrude1", "operation": "ADD", "sketch": "Sketch1",
-     "reverse": false, "merge": true, "flipSideToCut": false, "bothDirections": false,
-     "dir1": {"end": "BLIND", "endCode": 0, "depth": 0.01}},
-    {"kind": "sketch", "name": "Sketch2",
-     "plane": {"origin": [0,0,0.01], "normal": [0,0,1], "xDir": [1,0,0]},
-     "entities": [{"type": "circle", "construction": false, "center": [0.05,0.03,0.01], "radius": 0.01}],
-     "skipped": []},
-    {"kind": "extrude", "name": "Cut-Extrude1", "operation": "REMOVE", "sketch": "Sketch2",
-     "reverse": false, "merge": true, "flipSideToCut": false, "bothDirections": false,
-     "dir1": {"end": "THROUGH_ALL", "endCode": 1, "depth": 0.01}},
-    {"kind": "plane", "name": "Plane1", "origin": [0,0.06,0], "normal": [0,1,0], "xDir": [1,0,0]},
-    {"kind": "sketch", "name": "Sketch3",
-     "plane": {"origin": [0,0.06,0], "normal": [0,1,0], "xDir": [1,0,0]},
-     "entities": [
-       {"type": "line", "construction": true, "start": [0.02,0.06,0], "end": [0.02,0.06,0.01]},
-       {"type": "line", "construction": false, "start": [0.02,0.06,0], "end": [0.03,0.06,0]},
-       {"type": "arc", "construction": false, "center": [0.02,0.06,0.005], "radius": 0.0111803,
-        "start": [0.03,0.06,0], "end": [0.03,0.06,0.01], "ccw": false},
-       {"type": "line", "construction": false, "start": [0.03,0.06,0.01], "end": [0.02,0.06,0.01]}
-     ], "skipped": []},
-    {"kind": "revolve", "name": "Revolve1", "operation": "ADD", "sketch": "Sketch3", "type": "ONE_DIRECTION",
-     "angle1": 6.283185307179586, "angle2": 0.0, "reverse": false, "merge": true,
-     "axis": {"type": "sketchLine", "start": [0.02,0.06,0], "end": [0.02,0.06,0.01]}},
-    {"kind": "unsupported", "name": "Fillet1", "swType": "Fillet"}
+    {
+      "kind": "plane",
+      "name": "Front Plane",
+      "origin": [
+        0,
+        0,
+        0
+      ],
+      "normal": [
+        0,
+        0,
+        1
+      ],
+      "xDir": [
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "kind": "plane",
+      "name": "Top Plane",
+      "origin": [
+        0,
+        0,
+        0
+      ],
+      "normal": [
+        0,
+        1,
+        0
+      ],
+      "xDir": [
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "kind": "plane",
+      "name": "Right Plane",
+      "origin": [
+        0,
+        0,
+        0
+      ],
+      "normal": [
+        1,
+        0,
+        0
+      ],
+      "xDir": [
+        0,
+        0,
+        -1
+      ]
+    },
+    {
+      "kind": "sketch",
+      "name": "Sketch1",
+      "plane": {
+        "origin": [
+          0,
+          0,
+          0
+        ],
+        "normal": [
+          0,
+          0,
+          1
+        ],
+        "xDir": [
+          1,
+          0,
+          0
+        ]
+      },
+      "entities": [
+        {
+          "type": "line",
+          "construction": false,
+          "start": [
+            0,
+            0,
+            0
+          ],
+          "end": [
+            0.1,
+            0,
+            0
+          ]
+        },
+        {
+          "type": "line",
+          "construction": false,
+          "start": [
+            0.1,
+            0,
+            0
+          ],
+          "end": [
+            0.1,
+            0.06,
+            0
+          ]
+        },
+        {
+          "type": "line",
+          "construction": false,
+          "start": [
+            0.1,
+            0.06,
+            0
+          ],
+          "end": [
+            0,
+            0.06,
+            0
+          ]
+        },
+        {
+          "type": "line",
+          "construction": false,
+          "start": [
+            0,
+            0.06,
+            0
+          ],
+          "end": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "skipped": []
+    },
+    {
+      "kind": "extrude",
+      "name": "Boss-Extrude1",
+      "operation": "ADD",
+      "sketch": "Sketch1",
+      "reverse": false,
+      "merge": true,
+      "flipSideToCut": false,
+      "bothDirections": false,
+      "dir1": {
+        "end": "BLIND",
+        "endCode": 0,
+        "depth": 0.01
+      }
+    },
+    {
+      "kind": "sketch",
+      "name": "Sketch2",
+      "plane": {
+        "origin": [
+          0,
+          0,
+          0.01
+        ],
+        "normal": [
+          0,
+          0,
+          1
+        ],
+        "xDir": [
+          1,
+          0,
+          0
+        ]
+      },
+      "entities": [
+        {
+          "type": "circle",
+          "construction": false,
+          "center": [
+            0.05,
+            0.03,
+            0.01
+          ],
+          "radius": 0.01
+        }
+      ],
+      "skipped": []
+    },
+    {
+      "kind": "extrude",
+      "name": "Cut-Extrude1",
+      "operation": "REMOVE",
+      "sketch": "Sketch2",
+      "reverse": false,
+      "merge": true,
+      "flipSideToCut": false,
+      "bothDirections": false,
+      "dir1": {
+        "end": "THROUGH_ALL",
+        "endCode": 1,
+        "depth": 0.01
+      }
+    },
+    {
+      "kind": "plane",
+      "name": "Plane1",
+      "origin": [
+        0,
+        0.06,
+        0
+      ],
+      "normal": [
+        0,
+        1,
+        0
+      ],
+      "xDir": [
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "kind": "sketch",
+      "name": "Sketch3",
+      "plane": {
+        "origin": [
+          0,
+          0.06,
+          0
+        ],
+        "normal": [
+          0,
+          1,
+          0
+        ],
+        "xDir": [
+          1,
+          0,
+          0
+        ]
+      },
+      "entities": [
+        {
+          "type": "line",
+          "construction": true,
+          "start": [
+            0.02,
+            0.06,
+            0
+          ],
+          "end": [
+            0.02,
+            0.06,
+            0.01
+          ]
+        },
+        {
+          "type": "line",
+          "construction": false,
+          "start": [
+            0.02,
+            0.06,
+            0
+          ],
+          "end": [
+            0.03,
+            0.06,
+            0
+          ]
+        },
+        {
+          "type": "arc",
+          "construction": false,
+          "center": [
+            0.02,
+            0.06,
+            0.005
+          ],
+          "radius": 0.0111803,
+          "start": [
+            0.03,
+            0.06,
+            0
+          ],
+          "end": [
+            0.03,
+            0.06,
+            0.01
+          ],
+          "ccw": false
+        },
+        {
+          "type": "line",
+          "construction": false,
+          "start": [
+            0.03,
+            0.06,
+            0.01
+          ],
+          "end": [
+            0.02,
+            0.06,
+            0.01
+          ]
+        }
+      ],
+      "skipped": []
+    },
+    {
+      "kind": "revolve",
+      "name": "Revolve1",
+      "operation": "ADD",
+      "sketch": "Sketch3",
+      "type": "ONE_DIRECTION",
+      "angle1": 6.283185307179586,
+      "angle2": 0.0,
+      "reverse": false,
+      "merge": true,
+      "axis": {
+        "type": "sketchLine",
+        "start": [
+          0.02,
+          0.06,
+          0
+        ],
+        "end": [
+          0.02,
+          0.06,
+          0.01
+        ]
+      }
+    },
+    {
+      "kind": "fillet",
+      "name": "Fillet1",
+      "filletType": "CONSTANT",
+      "radius": 0.002,
+      "tangentPropagation": true,
+      "edges": [
+        [
+          [
+            0,
+            0.0,
+            0.01
+          ],
+          [
+            0.05,
+            0.0,
+            0.01
+          ],
+          [
+            0.1,
+            0.0,
+            0.01
+          ]
+        ]
+      ]
+    },
+    {
+      "kind": "chamfer",
+      "name": "Chamfer1",
+      "chamferType": "EQUAL_DISTANCE",
+      "distance1": 0.001,
+      "distance2": 0.001,
+      "flip": false,
+      "edges": [
+        [
+          [
+            0,
+            0.06,
+            0.01
+          ],
+          [
+            0.05,
+            0.06,
+            0.01
+          ]
+        ],
+        [
+          [
+            0.1,
+            0,
+            0.01
+          ],
+          [
+            0.1,
+            0.03,
+            0.01
+          ]
+        ]
+      ]
+    },
+    {
+      "kind": "fillet",
+      "name": "VarFillet",
+      "filletType": "VARIABLE",
+      "radius": 0.001,
+      "edges": []
+    }
   ],
   "notes": []
 }
