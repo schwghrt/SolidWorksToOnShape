@@ -214,7 +214,7 @@ def fs_find_plane(origin, normal, plane_feature_ids):
         for (var f in evaluateQuery(context, c))
         {{
             var pl = evPlane(context, {{ "face" : f }});
-            if (abs(abs(dot(pl.normal, n)) - 1) < 1e-7 && abs(dot(o - pl.origin, pl.normal)) < 1e-8 * meter)
+            if (abs(abs(dot(pl.normal, n)) - 1) < 1e-6 && abs(dot(o - pl.origin, pl.normal)) < 1e-6 * meter)
             {{
                 return {{ "id" : transientQueriesToStrings(f),
                          "origin" : [pl.origin[0] / meter, pl.origin[1] / meter, pl.origin[2] / meter],
@@ -300,18 +300,15 @@ class Rebuilder:
             return {"id": "<face>", "origin": origin, "normal": normal, "x": perpendicular(normal)}
         return self.b.fs(fs_find_plane(origin, normal, self.plane_fids))
 
-    def do_plane(self, it):
-        origin, normal = sw_to_onshape(it["origin"]), unit(sw_to_onshape(it["normal"]))
+    def make_offset_plane(self, name, origin, normal):
+        """Offset plane from the parallel default plane; returns its feature id or None."""
         for fr in DEFAULT_PLANES.values():
-            if coplanar(origin, normal, fr):
-                return  # SolidWorks' own Front/Top/Right: Onshape already has them
-        for name, fr in DEFAULT_PLANES.items():
             if abs(abs(dot(normal, fr["normal"])) - 1) < ANG_TOL:
                 offset = dot(origin, fr["normal"])
                 base = self.find_plane(fr["origin"], fr["normal"])
                 if not isinstance(base, dict):
                     raise OnshapeError(f"unexpected plane lookup result: {str(base)[:300]}")
-                feat = {"btType": "BTMFeature-134", "featureType": "cPlane", "name": it["name"], "parameters": [
+                feat = {"btType": "BTMFeature-134", "featureType": "cPlane", "name": name, "parameters": [
                     q_ids("entities", [base["id"]]),
                     p_enum("cplaneType", "CPlaneType", "OFFSET"),
                     p_qty("offset", mm(abs(offset))),
@@ -319,16 +316,30 @@ class Rebuilder:
                 ]}
                 fid, status = self.b.add(feat)
                 self.plane_fids.append(fid)
-                self.local_planes[it["name"]] = {"origin": origin, "normal": fr["normal"], "x": fr["x"]}
-                self.log.append((it["name"], "plane", status))
-                return
-        self.note(f"Plane '{it['name']}' isn't parallel to Front, Top or Right; stage 1 can't rebuild it")
+                self.local_planes[name] = {"origin": scale(fr["normal"], offset), "normal": fr["normal"], "x": fr["x"]}
+                self.log.append((name, "plane", status))
+                return fid
+        return None
+
+    def do_plane(self, it):
+        origin, normal = sw_to_onshape(it["origin"]), unit(sw_to_onshape(it["normal"]))
+        for fr in DEFAULT_PLANES.values():
+            if coplanar(origin, normal, fr):
+                return  # SolidWorks' own Front/Top/Right: Onshape already has them
+        if not self.make_offset_plane(it["name"], origin, normal):
+            self.note(f"Plane '{it['name']}' isn't parallel to Front, Top or Right; stage 1 can't rebuild it")
 
     # sketches -----------------------------------------------------------
     def do_sketch(self, it):
         pl = it["plane"]
         origin, normal = sw_to_onshape(pl["origin"]), unit(sw_to_onshape(pl["normal"]))
         found = self.find_plane(origin, normal)
+        if not found:
+            # The face it sat on doesn't exist here (e.g. an earlier feature was skipped):
+            # put the sketch on an offset plane in the same place instead.
+            if self.make_offset_plane(f"{it['name']} plane", origin, normal):
+                self.note(f"Sketch '{it['name']}': its face wasn't found, so it's on a new offset plane")
+                found = self.find_plane(origin, normal)
         if not found:
             self.note(f"Sketch '{it['name']}': no matching plane or face in Onshape, skipped")
             return
@@ -348,8 +359,10 @@ class Rebuilder:
             lines.append((src["start"], src["end"], ent["entityId"]))
         self.sketches[it["name"]] = {"featureId": fid, "frame": frame, "swNormal": normal, "lines": lines}
         self.log.append((it["name"], "sketch", status))
-        for s in it.get("skipped", []):
-            self.note(f"Sketch '{it['name']}': {s} not supported yet")
+        skipped = it.get("skipped", [])
+        for kind in sorted(set(skipped)):
+            n = skipped.count(kind)
+            self.note(f"Sketch '{it['name']}': {n} {kind} item{'s' if n > 1 else ''} not supported yet")
 
     def regions(self, sk):
         ids = self.b.fs(fs_sketch_regions(sk["featureId"]))
