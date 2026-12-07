@@ -371,8 +371,6 @@ class Rebuilder:
         return [i for i in (ids if isinstance(ids, list) else [ids]) if i]
 
     def operation(self, it):
-        if it.get("swType") in ("Extrusion", "Boss"):   # files from the 5092963 reader misread these
-            it["operation"] = "ADD"
         if it["operation"] == "REMOVE":
             return "REMOVE"
         if not self.has_body or not it.get("merge", True):
@@ -382,6 +380,8 @@ class Rebuilder:
 
     # extrude ------------------------------------------------------------
     def do_extrude(self, it):
+        if it.get("swType") in ("Extrusion", "Boss"):   # files from the 5092963 reader misread these
+            it["operation"] = "ADD"
         sk = self.sketches.get(it.get("sketch"))
         if not sk:
             self.note(f"Extrude '{it['name']}': its sketch wasn't rebuilt, skipped")

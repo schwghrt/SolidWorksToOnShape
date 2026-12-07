@@ -95,3 +95,13 @@ def test_fs_value_parsing_fully_qualified_types():
     ]}
     assert fs_value(raw) == {"id": "JDC", "x": [1.0]}
     assert fs_value({"btType": q + "BTFSValueUndefined"}) is None
+
+
+def test_misread_base_extrude_is_fixed_before_direction_is_chosen():
+    data = json.loads(SAMPLE.read_text())
+    boss = next(f for f in data["features"] if f["name"] == "Boss-Extrude1")
+    boss.update({"operation": "REMOVE", "swType": "Extrusion"})
+    backend = rb.DryRunBackend()
+    rb.Rebuilder(backend, dry_run=True).run(data)
+    p = params(next(f for f in backend.features if f["name"] == "Boss-Extrude1"))
+    assert p["operationType"] == "NEW" and p["oppositeDirection"] is False
