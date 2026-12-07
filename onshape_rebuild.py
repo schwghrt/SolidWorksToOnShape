@@ -12,7 +12,7 @@ so that SolidWorks' Front/Top/Right planes land on Onshape's Front/Top/Right.
 
 Usage:
     python onshape_rebuild.py                                       # pick the .features.json in a dialog
-    python onshape_rebuild.py bracket.features.json                 # new document
+    python onshape_rebuild.py bracket.features.json                 # same document as last run (else new)
     python onshape_rebuild.py bracket.features.json --document-url "<Onshape URL>"
     python onshape_rebuild.py bracket.features.json --dry-run       # no API calls; writes the feature JSON
     python onshape_rebuild.py --dump-features "<Onshape Part Studio URL>"   # print a Part Studio's features
@@ -77,6 +77,24 @@ class Frame:
 def q_ids(param_id, ids):
     return {"btType": "BTMParameterQueryList-148", "parameterId": param_id,
             "queries": [{"btType": "BTMIndividualQuery-138", "deterministicIds": list(ids)}]}
+
+
+def q_fs(param_id, expression):
+    """A query written in FeatureScript, resolved by Onshape when the feature regenerates.
+
+    Saves the separate FeatureScript call a deterministic-id lookup would cost.
+    """
+    return {"btType": "BTMParameterQueryList-148", "parameterId": param_id,
+            "queries": [{"btType": "BTMIndividualQuery-138", "queryString": f"query = {expression};"}]}
+
+
+def q_plane(param_id, found):
+    """Query for a plane found by Rebuilder.find_plane: by FeatureScript or by id."""
+    return q_fs(param_id, found["query"]) if "query" in found else q_ids(param_id, [found["id"]])
+
+
+def fs_default_plane(name):
+    return f'qCreatedBy(makeId("{name}"), EntityType.FACE)'
 
 
 def p_enum(param_id, enum_name, value):
@@ -440,8 +458,11 @@ class Rebuilder:
 
     # planes -------------------------------------------------------------
     def find_plane(self, origin, normal):
+        for name, fr in DEFAULT_PLANES.items():   # known frames: no Onshape call needed
+            if coplanar(origin, normal, fr):
+                return {"query": fs_default_plane(name), **fr}
         if self.dry:
-            for name, fr in list(DEFAULT_PLANES.items()) + list(self.local_planes.items()):
+            for name, fr in self.local_planes.items():
                 if coplanar(origin, normal, fr):
                     return {"id": f"<{name}>", **fr}
             return {"id": "<face>", "origin": origin, "normal": normal, "x": perpendicular(normal)}
@@ -456,7 +477,7 @@ class Rebuilder:
                 if not isinstance(base, dict):
                     raise OnshapeError(f"unexpected plane lookup result: {str(base)[:300]}")
                 feat = {"btType": "BTMFeature-134", "featureType": "cPlane", "name": name, "parameters": [
-                    q_ids("entities", [base["id"]]),
+                    q_plane("entities", base),
                     p_enum("cplaneType", "CPlaneType", "OFFSET"),
                     p_qty("offset", mm(abs(offset))),
                     p_bool("oppositeDirection", offset < 0),
@@ -504,7 +525,7 @@ class Rebuilder:
         for mode in modes:
             entities, constraints = sketch_entities({"entities": model_entities}, frame, normal, mode)
             feat = {"btType": "BTMSketch-151", "featureType": "newSketch", "name": it["name"],
-                    "parameters": [q_ids("sketchPlane", [found["id"]])],
+                    "parameters": [q_plane("sketchPlane", found)],
                     "entities": entities, "constraints": constraints}
             try:
                 fid, status = self.b.add(feat)
@@ -527,18 +548,17 @@ class Rebuilder:
         for src, ent in zip([e for e in model_entities if e["type"] == "line"],
                             [e for e in entities if e["entityId"].startswith("line")]):
             lines.append((src["start"], src["end"], ent["entityId"]))
-        self.sketches[it["name"]] = {"featureId": fid, "frame": frame, "swNormal": normal, "lines": lines}
+        self.sketches[it["name"]] = {"featureId": fid, "frame": frame, "swNormal": normal, "lines": lines,
+                                     "skipped": it.get("skipped", [])}
         self.log.append((it["name"], "sketch", status))
         skipped = it.get("skipped", [])
         for kind in sorted(set(skipped)):
             n = skipped.count(kind)
             self.note(f"Sketch '{it['name']}': {n} {kind} item{'s' if n > 1 else ''} not supported yet")
 
-    def regions(self, sk):
-        ids = self.b.fs(fs_sketch_regions(sk["featureId"]))
-        if not ids:
-            return []
-        return [i for i in (ids if isinstance(ids, list) else [ids]) if i]
+    def regions(self, param_id, sk):
+        """The sketch's closed regions, resolved by Onshape inside the feature (no extra call)."""
+        return q_fs(param_id, f'qSketchRegion(makeId("{sk["featureId"]}"), true)')
 
     def operation(self, it):
         if it["operation"] == "REMOVE":
@@ -568,15 +588,10 @@ class Rebuilder:
             direction = scale(direction, -1)
         opposite = dot(direction, sk["frame"].normal) < 0
 
-        regions = self.regions(sk)
-        if not regions:
-            self.note(f"Extrude '{it['name']}': sketch '{it['sketch']}' has no closed profile here "
-                      f"(its skipped items probably formed it), skipped")
-            return
         params = [
             p_enum("bodyType", "ExtendedToolBodyType", "SOLID"),
             p_enum("operationType", "NewBodyOperationType", self.operation(it)),
-            q_ids("entities", regions),
+            self.regions("entities", sk),
             p_bool("oppositeDirection", opposite),
         ]
         end = d1["end"]
@@ -606,6 +621,9 @@ class Rebuilder:
         fid, status = self.b.add({"btType": "BTMFeature-134", "featureType": "extrude",
                                   "name": it["name"], "parameters": params})
         self.log.append((it["name"], "extrude", status))
+        if status == "ERROR" and sk.get("skipped"):
+            self.note(f"Extrude '{it['name']}': sketch '{it['sketch']}' may have no closed profile here "
+                      f"(its skipped {', '.join(sorted(set(sk['skipped'])))} probably formed it)")
 
     # revolve ------------------------------------------------------------
     def do_revolve(self, it):
@@ -630,15 +648,13 @@ class Rebuilder:
         if not axis_fid:
             self.note(f"Revolve '{it['name']}': couldn't find its axis line in the rebuilt sketches, skipped")
             return
-        edge = self.b.fs(fs_sketch_edge(axis_fid, axis_eid))
-        edge_ids = edge if isinstance(edge, list) else [edge]
 
         rtype, a1, a2 = it["type"], it["angle1"], it["angle2"]
         params = [
             p_enum("bodyType", "ExtendedToolBodyType", "SOLID"),
             p_enum("operationType", "NewBodyOperationType", self.operation(it)),
-            q_ids("entities", self.regions(sk)),
-            q_ids("axis", edge_ids),
+            self.regions("entities", sk),
+            q_fs("axis", f'sketchEntityQuery(makeId("{axis_fid}"), EntityType.EDGE, "{axis_eid}")'),
             p_bool("oppositeDirection", bool(it.get("reverse"))),
         ]
         if rtype == "ONE_DIRECTION" and abs(a1 - 2 * math.pi) < 1e-9:
@@ -791,8 +807,8 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(description="Rebuild a SolidWorks feature tree (from sw_extract.py) in Onshape.")
     p.add_argument("json", type=Path, nargs="?", help="Feature JSON written by sw_extract.py")
     p.add_argument("--document-url", help="Onshape document or Part Studio URL to build into "
-                                          "(default: a new document)")
-    p.add_argument("--new-document", metavar="NAME", help="Name for the new document")
+                                          "(default: the document from the last run, else a new one)")
+    p.add_argument("--new-document", metavar="NAME", help="Always create a new document, with this name")
     p.add_argument("--dry-run", action="store_true", help="Don't call Onshape; write the feature JSON instead")
     p.add_argument("--dump-features", metavar="URL", help="Print the features of an Onshape Part Studio and exit")
     args = p.parse_args(argv)
@@ -831,6 +847,10 @@ def main(argv=None) -> int:
             return 0
 
         c = client_from_env()
+        state_path = args.json.with_name(args.json.name.replace(".features.json", "") + ".onshape.json")
+        name = Path(data.get("source", "Part")).stem
+        replace_eid = None   # the previous rebuild's Part Studio, deleted once the new one is built
+        did = None
         if args.document_url:
             m = DOC_URL_RE.search(args.document_url)
             if not m:
@@ -838,14 +858,31 @@ def main(argv=None) -> int:
                 return 2
             did, wid, eid = m.groups()
             eid = eid or c.first_part_studio(did, wid)
-        else:
-            name = args.new_document or Path(data.get("source", "Part")).stem
+        elif not args.new_document and state_path.is_file():
+            # Rebuild into the same document as last time: a fresh Part Studio replaces the old one.
+            try:
+                prev = json.loads(state_path.read_text())
+                print(f"Rebuilding in the same Onshape document as last time ({prev['url']})...")
+                eid = c.create_part_studio(prev["did"], prev["wid"], name)
+                did, wid, replace_eid = prev["did"], prev["wid"], prev["eid"]
+            except (OnshapeError, KeyError, ValueError) as e:
+                print(f"  couldn't use it ({str(e)[:200]}); creating a new document instead")
+        if did is None and not args.document_url:
+            name = args.new_document or name
             print(f"Creating document '{name}'...")
             did, wid = c.create_document(name)
             eid = c.first_part_studio(did, wid)
 
         rb = Rebuilder(LiveBackend(c, did, wid, eid))
         rb.run(data)
+        if replace_eid and replace_eid != eid:
+            try:
+                c.delete_element(did, wid, replace_eid)
+            except OnshapeError as e:
+                rb.note(f"Couldn't delete the previous Part Studio: {str(e)[:200]}")
+        if not args.document_url:
+            state_path.write_text(json.dumps({"did": did, "wid": wid, "eid": eid,
+                                              "url": c.document_url(did, wid, eid)}, indent=2))
 
         report = [f"Rebuild of {data.get('source')}", f"Onshape: {c.document_url(did, wid, eid)}", ""]
         try:

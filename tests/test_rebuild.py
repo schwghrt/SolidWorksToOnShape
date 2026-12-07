@@ -16,7 +16,8 @@ def params(feature):
     out = {}
     for p in feature["parameters"]:
         if "queries" in p:
-            out[p["parameterId"]] = p["queries"][0]["deterministicIds"]
+            q = p["queries"][0]
+            out[p["parameterId"]] = q.get("deterministicIds") or q["queryString"]
         else:
             out[p["parameterId"]] = p.get("value", p.get("expression"))
     return out
@@ -57,15 +58,17 @@ def test_dry_run_sample():
     feats = {f["name"]: f for f in backend.features}
     assert list(feats) == ["Sketch1", "Boss-Extrude1", "Sketch2", "Cut-Extrude1", "Plane1", "Sketch3", "Revolve1",
                            "Fillet1", "Chamfer1"]
-    assert params(feats["Sketch1"])["sketchPlane"] == ["<Front>"]
+    assert params(feats["Sketch1"])["sketchPlane"] == 'query = qCreatedBy(makeId("Front"), EntityType.FACE);'
+    assert "qSketchRegion" in params(feats["Boss-Extrude1"])["entities"]
     boss, cut = params(feats["Boss-Extrude1"]), params(feats["Cut-Extrude1"])
     assert boss["operationType"] == "NEW" and boss["depth"] == "10 mm" and boss["oppositeDirection"] is False
     assert cut["operationType"] == "REMOVE" and cut["endBound"] == "THROUGH_ALL" and cut["oppositeDirection"] is True
     plane = params(feats["Plane1"])
-    assert plane["entities"] == ["<Top>"] and plane["offset"] == "60 mm" and plane["oppositeDirection"] is False
+    assert plane["entities"] == 'query = qCreatedBy(makeId("Top"), EntityType.FACE);' and plane["offset"] == "60 mm" and plane["oppositeDirection"] is False
     assert params(feats["Sketch3"])["sketchPlane"] == ["<Plane1>"]
     rev = params(feats["Revolve1"])
     assert rev["revolveType"] == "FULL" and rev["operationType"] == "ADD"
+    assert "sketchEntityQuery" in rev["axis"]
     fil = params(feats["Fillet1"])
     assert fil["radius"] == "2 mm" and fil["entities"] == ["EDGE"]
     ch = params(feats["Chamfer1"])
@@ -165,3 +168,40 @@ def test_spline_format_falls_back_when_onshape_rejects_it():
     r.do_sketch(sk)
     assert r.spline_mode == "polyline" and len(backend.features) == 1
     assert any("many short lines" in p for p in r.problems)
+
+
+def test_second_run_reuses_the_document(tmp_path, monkeypatch):
+    src = tmp_path / "Plate.features.json"
+    src.write_text(SAMPLE.read_text())
+
+    class FakeClient:
+        calls = 0
+
+        def __init__(self):
+            self.log = []
+
+        def create_document(self, name):
+            self.log.append("create_document"); return "D", "W"  # noqa: E702
+
+        def first_part_studio(self, did, wid):
+            return "E1"
+
+        def create_part_studio(self, did, wid, name):
+            self.log.append("create_part_studio"); return "E2"  # noqa: E702
+
+        def delete_element(self, did, wid, eid):
+            self.log.append(f"delete {eid}")
+
+        def document_url(self, did, wid, eid=None):
+            return f"https://cad.onshape.com/documents/{did}/w/{wid}/e/{eid}"
+
+        def mass_properties(self, *a):
+            return {}
+
+    fake = FakeClient()
+    monkeypatch.setattr(rb, "client_from_env", lambda: fake)
+    monkeypatch.setattr(rb.Rebuilder, "run", lambda self, data: None)
+    rb.main([str(src)])
+    rb.main([str(src)])
+    assert fake.log == ["create_document", "create_part_studio", "delete E1"]
+    assert json.loads((tmp_path / "Plate.onshape.json").read_text())["eid"] == "E2"

@@ -37,11 +37,15 @@ The part is rotated so SolidWorks' Front, Top and Right planes land on Onshape's
 
 ```
 python sw_extract.py bracket.SLDPRT                 # or no argument to pick the file in a dialog
-python onshape_rebuild.py bracket.features.json     # builds into a new Onshape document (no argument: pick the file)
+python onshape_rebuild.py bracket.features.json     # builds in Onshape (no argument: pick the file)
 ```
 
+The first rebuild of a part creates an Onshape document and remembers it in `<part>.onshape.json`
+next to the part. Later rebuilds go into that same document: a fresh Part Studio replaces the old
+one, so no copies pile up. Delete `<part>.onshape.json` (or use `--new-document`) to start over.
+
 Options for `onshape_rebuild.py`:
-- `--new-document "Bracket rev B"`: name the new document
+- `--new-document "Bracket rev B"`: always create a new document, with this name
 - `--document-url "<Onshape URL>"`: build into an existing document or Part Studio
 - `--dry-run`: no Onshape calls; writes the Onshape feature JSON it would send
 - `--dump-features "<Part Studio URL>"`: print the raw features of a Part Studio (handy for comparing with a feature made by hand)

@@ -60,6 +60,12 @@ class OnshapeClient:
             raise OnshapeError("That document has no Part Studio.")
         return elements[0]["id"]
 
+    def create_part_studio(self, did: str, wid: str, name: str) -> str:
+        return self._call("POST", f"/partstudios/d/{did}/w/{wid}", json={"name": name})["id"]
+
+    def delete_element(self, did: str, wid: str, eid: str) -> None:
+        self._call("DELETE", f"/elements/d/{did}/w/{wid}/e/{eid}")
+
     def document_url(self, did: str, wid: str, eid: str | None = None) -> str:
         url = f"{self.base_url}/documents/{did}/w/{wid}"
         return f"{url}/e/{eid}" if eid else url
