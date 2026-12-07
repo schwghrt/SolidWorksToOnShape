@@ -217,9 +217,4 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    launched_without_args = len(sys.argv) == 1
-    code = main()
-    if launched_without_args and sys.stdin and sys.stdin.isatty():
-        # Keep the console open when the script was double-clicked, so the result can be read.
-        input("\nPress Enter to close...")
-    sys.exit(code)
+    sys.exit(main())

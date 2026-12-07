@@ -303,19 +303,46 @@ def read_sketch(app, feat, report):
     return out
 
 
+def _as_floats(res):
+    """Floats from what an [out]-array call gave back, or None."""
+    if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], (bool, int)) and \
+            isinstance(res[1], (tuple, list)):
+        res = res[1]
+    if isinstance(res, (tuple, list)) and res and all(isinstance(v, (int, float)) for v in res):
+        return [float(v) for v in res]
+    return None
+
+
 def _out_array(obj, name):
     """Read an array from a SolidWorks method with an [out] array argument.
 
-    pywin32 usually returns (result, array) for these; some type libraries
-    return the array directly.
+    SplineParamData.GetControlPoints(out ControlPoints) and GetKnots(out
+    Knots) return a bool and hand the array back through a by-reference
+    argument. Called with no argument, SolidWorks answers "Parameter not
+    optional", so a by-reference VARIANT is passed and read back.
     """
-    res = call(obj, name)
-    if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], (bool, int)) and \
-            isinstance(res[1], (tuple, list)):
-        return [float(v) for v in res[1]]
-    if isinstance(res, (tuple, list)):
-        return [float(v) for v in res]
-    raise RuntimeError(f"{name} returned {type(res).__name__}")
+    errors = []
+    try:
+        import pythoncom
+        import win32com.client
+        ole = obj._oleobj_
+        dispid = ole.GetIDsOfNames(name)
+        out = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_VARIANT, None)
+        ret = ole.Invoke(dispid, 0, pythoncom.DISPATCH_METHOD, True, out)
+        for candidate in (out.value, ret):
+            got = _as_floats(candidate)
+            if got:
+                return got
+        errors.append(f"by-reference call gave {ret!r}")
+    except Exception as e:  # no pywin32 (tests) or the call itself failed
+        errors.append(str(e))
+    try:
+        got = _as_floats(call(obj, name))
+        if got:
+            return got
+    except Exception as e:
+        errors.append(str(e))
+    raise RuntimeError(f"{name} failed: {'; '.join(errors)}")
 
 
 def _coplanar_all(points, plane, tol=1e-7):
@@ -349,7 +376,10 @@ def read_spline(seg, to_model, plane, construction, report, sketch_name):
     # Exact NURBS.
     try:
         curve = call(seg, "GetCurve")
-        spd = call(curve, "GetBCurveParams5", False, False, True, False)
+        try:
+            spd = call(curve, "GetBCurveParams5", False, False, True, False)
+        except Exception as e:
+            raise RuntimeError(f"GetBCurveParams5 failed: {e}") from e
         dim, order = int(spd.Dimension), int(spd.Order)
         cps = _out_array(spd, "GetControlPoints")
         knots = _out_array(spd, "GetKnots")
@@ -725,7 +755,4 @@ def main(argv=None) -> int:
 if __name__ == "__main__":
     from output_capture import capture_output_to_clipboard
     capture_output_to_clipboard()
-    code = main()
-    if len(sys.argv) == 1 and sys.stdin and sys.stdin.isatty():
-        input("\nPress Enter to close...")
-    sys.exit(code)
+    sys.exit(main())
