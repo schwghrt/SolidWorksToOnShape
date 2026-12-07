@@ -456,7 +456,7 @@ def fs_inspect(fids):
     ids = ", ".join(f'"{fid}"' for fid in fids)
     return f"""function(context is Context, queries is map)
 {{
-    var out = {{}};
+    var result = {{}};
     for (var fid in [{ids}])
     {{
         var r = {{}};
@@ -465,9 +465,9 @@ def fs_inspect(fids):
         var q = size(evaluateQuery(context, bodies)) > 0 ? bodies : verts;
         if (size(evaluateQuery(context, q)) > 0)
         {{
-            var box = evBox3d(context, {{ "topology" : q, "tight" : true }});
-            r.min = [box.minCorner[0] / meter, box.minCorner[1] / meter, box.minCorner[2] / meter];
-            r.max = [box.maxCorner[0] / meter, box.maxCorner[1] / meter, box.maxCorner[2] / meter];
+            var bb = evBox3d(context, {{ "topology" : q, "tight" : true }});
+            r.min = [bb.minCorner[0] / meter, bb.minCorner[1] / meter, bb.minCorner[2] / meter];
+            r.max = [bb.maxCorner[0] / meter, bb.maxCorner[1] / meter, bb.maxCorner[2] / meter];
         }}
         var edges = evaluateQuery(context, qCreatedBy(makeId(fid), EntityType.EDGE));
         if (size(edges) > 0 && size(evaluateQuery(context, bodies)) == 0)
@@ -480,9 +480,9 @@ def fs_inspect(fids):
                 r.planeX = [pl.x[0], pl.x[1], pl.x[2]];
             }}
         }}
-        out[fid] = r;
+        result[fid] = r;
     }}
-    return out;
+    return result;
 }}"""
 
 
