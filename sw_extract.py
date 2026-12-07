@@ -28,6 +28,7 @@ import json
 import math
 import sys
 import traceback
+import time
 import types
 from datetime import datetime, timezone
 from pathlib import Path
@@ -60,6 +61,17 @@ SILENT_TYPES = {
 }
 
 
+# --------------------------------------------------------------------------- progress
+
+_T0 = time.monotonic()
+VERBOSE = {"segments": False}
+
+
+def log(msg: str) -> None:
+    """Progress line with elapsed time, flushed at once so a hang shows where it is."""
+    print(f"[{time.monotonic() - _T0:6.1f}s] {msg}", flush=True)
+
+
 # --------------------------------------------------------------------------- COM helpers
 
 def connect_solidworks():
@@ -68,11 +80,16 @@ def connect_solidworks():
         import win32com.client
     except ImportError:
         sys.exit("Error: this script needs pywin32. Run: pip install pywin32")
+    log("Connecting to SolidWorks (this starts it if it isn't running)...")
     try:
         app = win32com.client.Dispatch("SldWorks.Application")
     except Exception as e:  # pragma: no cover - Windows only
         sys.exit(f"Error: couldn't start or connect to SolidWorks ({e}).")
     app.Visible = True
+    try:
+        log(f"Connected to SolidWorks {call(app, 'RevisionNumber')}")
+    except Exception:
+        log("Connected to SolidWorks")
     return app
 
 
@@ -126,11 +143,15 @@ def _doubles(values):
 
 def open_part(app, path: Path):
     model = call(app, "GetOpenDocumentByName", str(path))
-    if model is None:
+    if model is not None:
+        log(f"{path.name} is already open in SolidWorks")
+    else:
+        log(f"Opening {path.name} (if this stalls, look for a dialog in SolidWorks)...")
         errors, warnings = _byref_int(), _byref_int()
         model = call(app, "OpenDoc6", str(path), SW_DOC_PART, SW_OPEN_SILENT, "", errors, warnings)
         if model is None:
             sys.exit(f"Error: SolidWorks couldn't open {path} (error code {errors.value}).")
+        log("Opened")
     return model
 
 
@@ -172,8 +193,12 @@ def read_sketch(app, feat, report):
         "entities": [],
         "skipped": [],
     }
-    for seg in call(sketch, "GetSketchSegments") or ():
+    segments = call(sketch, "GetSketchSegments") or ()
+    log(f"    {len(segments)} sketch segments")
+    for i, seg in enumerate(segments, 1):
         kind = call(seg, "GetType")
+        if VERBOSE["segments"]:
+            log(f"      segment {i}/{len(segments)} (type {kind})")
         construction = bool(seg.ConstructionGeometry)
         try:
             if kind == SEG_LINE:
@@ -315,9 +340,13 @@ def mass_properties(model):
 def walk_tree(app, model):
     items, report = [], []
     seen_sketches = set()
+    index = 0
     feat = call(model, "FirstFeature")
     while feat is not None:
         ftype, name = call(feat, "GetTypeName2"), feat.Name
+        index += 1
+        if ftype not in SILENT_TYPES:
+            log(f"  [{index}] {name} ({ftype})")
         try:
             if call(feat, "IsSuppressed"):
                 report.append(f"'{name}': suppressed, skipped")
@@ -334,6 +363,7 @@ def walk_tree(app, model):
                 sub = call(feat, "GetFirstSubFeature")
                 while sub is not None:
                     if call(sub, "GetTypeName2") == "ProfileFeature" and sub.Name not in seen_sketches:
+                        log(f"    reading its sketch {sub.Name}")
                         items.append(read_sketch(app, sub, report))
                         seen_sketches.add(sub.Name)
                     sub = call(sub, "GetNextSubFeature")
@@ -370,8 +400,9 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(description="Save a SolidWorks part's feature tree as JSON.")
     p.add_argument("file", type=Path, nargs="?", help="SolidWorks part (.sldprt); omit to pick one")
     p.add_argument("-o", "--output", type=Path, help="Output JSON (default: <part>.features.json)")
-    p.add_argument("--debug", action="store_true", help="Print full errors")
+    p.add_argument("--debug", action="store_true", help="Print full errors and every sketch segment")
     args = p.parse_args(argv)
+    VERBOSE["segments"] = args.debug
 
     path = args.file or pick_file()
     if path is None:
@@ -384,8 +415,9 @@ def main(argv=None) -> int:
 
     app = connect_solidworks()
     model = open_part(app, path)
-    print(f"Reading feature tree of {path.name}...")
+    log(f"Reading feature tree of {path.name}...")
     items, report = walk_tree(app, model)
+    log("Computing mass properties...")
 
     data = {
         "format": "sw-feature-tree",
