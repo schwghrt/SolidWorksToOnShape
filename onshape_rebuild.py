@@ -242,11 +242,17 @@ def fs_sketch_edge(feature_id, entity_id):
 
 
 def fs_find_edges(point_sets):
-    """For each SolidWorks edge (a list of points on it), the solid edges in Onshape through all its points."""
+    """For each SolidWorks edge (a list of points on it), find the matching Onshape solid edge.
+
+    First the exact test (edges passing through every point). If none do, the
+    solid edge whose farthest sample point is closest wins, as long as that is
+    within 0.05 mm. Each result says how far off the match was.
+    """
     sets = ", ".join("[" + ", ".join(fs_vec(p) for p in pts) + "]" for pts in point_sets)
     return f"""function(context is Context, queries is map)
 {{
     var solidEdges = qOwnedByBody(qAllModifiableSolidBodies(), EntityType.EDGE);
+    var allEdges = evaluateQuery(context, solidEdges);
     var out = [];
     for (var pts in [{sets}])
     {{
@@ -255,7 +261,33 @@ def fs_find_edges(point_sets):
         {{
             q = qContainsPoint(q, p * meter);
         }}
-        out = append(out, transientQueriesToStrings(evaluateQuery(context, q)));
+        var exact = evaluateQuery(context, q);
+        if (size(exact) > 0)
+        {{
+            out = append(out, {{ "ids" : transientQueriesToStrings(exact), "gap" : 0 }});
+            continue;
+        }}
+        var best = undefined;
+        var bestGap = 1e9;
+        for (var e in allEdges)
+        {{
+            var worst = 0;
+            for (var p in pts)
+            {{
+                var d = evDistance(context, {{ "side0" : e, "side1" : p * meter }}).distance / meter;
+                if (d > worst)
+                    worst = d;
+            }}
+            if (worst < bestGap)
+            {{
+                bestGap = worst;
+                best = e;
+            }}
+        }}
+        if (best != undefined && bestGap < 5e-5)
+            out = append(out, {{ "ids" : [transientQueriesToStrings(best)], "gap" : bestGap }});
+        else
+            out = append(out, {{ "ids" : [], "gap" : bestGap }});
     }}
     return out;
 }}"""
@@ -294,7 +326,7 @@ class DryRunBackend:
         if "qSketchRegion" in script:
             return ["REGIONS"]
         if "qContainsPoint" in script:
-            return [["EDGE"] for _ in range(script.count("[vector("))]
+            return [{"ids": ["EDGE"], "gap": 0} for _ in range(script.count("[vector("))]
         return ["EDGE"]
 
 
@@ -518,17 +550,25 @@ class Rebuilder:
             self.note(f"{it['kind'].title()} '{it['name']}': no edges were read from SolidWorks, skipped")
             return None
         found = self.b.fs(fs_find_edges(point_sets)) or []
-        ids, missing = [], 0
+        ids, missing, gaps = [], 0, []
         for match in found:
-            match = match if isinstance(match, list) else [match]
-            match = [m for m in match if m]
-            if match:
-                ids += match
+            if not isinstance(match, dict):
+                match = {"ids": match if isinstance(match, list) else [match], "gap": 0}
+            got = [m for m in (match.get("ids") or []) if m]
+            gap = float(match.get("gap") or 0)
+            if got:
+                ids += got
+                if gap > 0:
+                    gaps.append(gap)
             else:
                 missing += 1
+                gaps.append(gap)
         ids = list(dict.fromkeys(ids))
+        if gaps:
+            print(f"    edge match: closest misses {', '.join(f'{g * 1000:.4f} mm' for g in gaps)}")
         if missing:
-            self.note(f"{it['kind'].title()} '{it['name']}': {missing} of {len(point_sets)} edges not found in Onshape")
+            self.note(f"{it['kind'].title()} '{it['name']}': {missing} of {len(point_sets)} edges not found in Onshape "
+                      f"(nearest edge was {max(gaps) * 1000:.3f} mm away)")
         if not ids:
             self.note(f"{it['kind'].title()} '{it['name']}': none of its edges were found, skipped")
             return None
