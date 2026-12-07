@@ -28,6 +28,7 @@ import json
 import math
 import sys
 import traceback
+import types
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -44,7 +45,7 @@ END_CONDITIONS = {               # swEndConditions_e
 }
 REVOLVE_TYPES = {0: "ONE_DIRECTION", 1: "MID_PLANE", 2: "TWO_DIRECTIONS"}  # swRevolveType_e
 
-# Feature types handled in stage 1, by IFeature.GetTypeName2()
+# Feature types handled in stage 1, by IFeature.GetTypeName2
 EXTRUDE_TYPES = {"Extrusion": "ADD", "Boss": "ADD", "Cut": "REMOVE", "ICE": "ADD"}
 REVOLVE_TYPES_BY_NAME = {"Revolution": "ADD", "RevCut": "REMOVE"}
 
@@ -74,6 +75,39 @@ def connect_solidworks():
     return app
 
 
+
+def call(obj, name, *args):
+    """Call a SolidWorks API method through pywin32's late binding.
+
+    pywin32 treats a method with no arguments as a property: reading the
+    attribute already calls it, and adding () then fails with
+    "Member not found". This helper handles both cases, and falls back to
+    invoking by name for methods missing from the object's type info.
+    """
+    if not args:
+        attr = getattr(obj, name)
+        return attr() if isinstance(attr, types.MethodType) else attr
+    try:
+        attr = getattr(obj, name)
+        if isinstance(attr, types.MethodType):
+            return attr(*args)
+    except Exception:
+        pass
+    import pythoncom
+    ole = obj._oleobj_
+    result = ole.Invoke(ole.GetIDsOfNames(name), 0, pythoncom.DISPATCH_METHOD, True, *args)
+    return _wrap(result)
+
+
+def _wrap(value):
+    import win32com.client
+    if type(value).__name__ == "PyIDispatch":
+        return win32com.client.Dispatch(value)
+    if isinstance(value, tuple):
+        return tuple(_wrap(v) for v in value)
+    return value
+
+
 def _byref_int():
     import pythoncom
     import win32com.client
@@ -81,16 +115,19 @@ def _byref_int():
 
 
 def _doubles(values):
-    import pythoncom
-    import win32com.client
+    try:
+        import pythoncom
+        import win32com.client
+    except ImportError:  # tests without pywin32
+        return [float(v) for v in values]
     return win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, [float(v) for v in values])
 
 
 def open_part(app, path: Path):
-    model = app.GetOpenDocumentByName(str(path))
+    model = call(app, "GetOpenDocumentByName", str(path))
     if model is None:
         errors, warnings = _byref_int(), _byref_int()
-        model = app.OpenDoc6(str(path), SW_DOC_PART, SW_OPEN_SILENT, "", errors, warnings)
+        model = call(app, "OpenDoc6", str(path), SW_DOC_PART, SW_OPEN_SILENT, "", errors, warnings)
         if model is None:
             sys.exit(f"Error: SolidWorks couldn't open {path} (error code {errors.value}).")
     return model
@@ -100,15 +137,15 @@ class Xform:
     """Applies a SolidWorks MathTransform with SolidWorks' own math, so conventions can't drift."""
 
     def __init__(self, app, transform):
-        self.mu = app.GetMathUtility()
+        self.mu = call(app, "GetMathUtility")
         self.t = transform
 
     def point(self, xyz):
-        p = self.mu.CreatePoint(_doubles(xyz)).MultiplyTransform(self.t)
+        p = call(call(self.mu, "CreatePoint", _doubles(xyz)), "MultiplyTransform", self.t)
         return [float(v) for v in p.ArrayData[:3]]
 
     def vector(self, xyz):
-        v = self.mu.CreateVector(_doubles(xyz)).MultiplyTransform(self.t)
+        v = call(call(self.mu, "CreateVector", _doubles(xyz)), "MultiplyTransform", self.t)
         d = [float(c) for c in v.ArrayData[:3]]
         n = math.sqrt(sum(c * c for c in d)) or 1.0
         return [c / n for c in d]
@@ -121,8 +158,8 @@ def _xyz(sketch_point):
 # --------------------------------------------------------------------------- readers
 
 def read_sketch(app, feat, report):
-    sketch = feat.GetSpecificFeature2()
-    to_model = Xform(app, sketch.ModelToSketchTransform.Inverse())
+    sketch = call(feat, "GetSpecificFeature2")
+    to_model = Xform(app, call(sketch.ModelToSketchTransform, "Inverse"))
     out = {
         "kind": "sketch",
         "name": feat.Name,
@@ -134,29 +171,29 @@ def read_sketch(app, feat, report):
         "entities": [],
         "skipped": [],
     }
-    for seg in sketch.GetSketchSegments() or ():
-        kind = seg.GetType()
+    for seg in call(sketch, "GetSketchSegments") or ():
+        kind = call(seg, "GetType")
         construction = bool(seg.ConstructionGeometry)
         try:
             if kind == SEG_LINE:
                 out["entities"].append({
                     "type": "line", "construction": construction,
-                    "start": to_model.point(_xyz(seg.GetStartPoint2())),
-                    "end": to_model.point(_xyz(seg.GetEndPoint2())),
+                    "start": to_model.point(_xyz(call(seg, "GetStartPoint2"))),
+                    "end": to_model.point(_xyz(call(seg, "GetEndPoint2"))),
                 })
             elif kind == SEG_ARC:
-                center = to_model.point(_xyz(seg.GetCenterPoint2()))
-                radius = float(seg.GetRadius())
-                if seg.IsCircle():
+                center = to_model.point(_xyz(call(seg, "GetCenterPoint2")))
+                radius = float(call(seg, "GetRadius"))
+                if call(seg, "IsCircle"):
                     out["entities"].append({"type": "circle", "construction": construction,
                                             "center": center, "radius": radius})
                 else:
                     out["entities"].append({
                         "type": "arc", "construction": construction, "center": center, "radius": radius,
-                        "start": to_model.point(_xyz(seg.GetStartPoint2())),
-                        "end": to_model.point(_xyz(seg.GetEndPoint2())),
+                        "start": to_model.point(_xyz(call(seg, "GetStartPoint2"))),
+                        "end": to_model.point(_xyz(call(seg, "GetEndPoint2"))),
                         # +1 = counterclockwise about the sketch normal, -1 = clockwise
-                        "ccw": seg.GetRotationDir() == 1,
+                        "ccw": call(seg, "GetRotationDir") == 1,
                     })
             else:
                 name = {SEG_ELLIPSE: "ellipse", SEG_SPLINE: "spline", SEG_TEXT: "text",
@@ -168,7 +205,7 @@ def read_sketch(app, feat, report):
     used = []
     for e in out["entities"]:
         used += [e[k] for k in ("start", "end", "center") if k in e]
-    for pt in sketch.GetSketchPoints2() or ():
+    for pt in call(sketch, "GetSketchPoints2") or ():
         at = to_model.point(_xyz(pt))
         if not any(math.dist(at, u) < 1e-9 for u in used):
             out["entities"].append({"type": "point", "at": at})
@@ -179,16 +216,16 @@ def read_sketch(app, feat, report):
 
 
 def profile_sketch_name(feat):
-    sub = feat.GetFirstSubFeature()
+    sub = call(feat, "GetFirstSubFeature")
     while sub is not None:
-        if sub.GetTypeName2() in ("ProfileFeature", "3DProfileFeature"):
+        if call(sub, "GetTypeName2") in ("ProfileFeature", "3DProfileFeature"):
             return sub.Name
-        sub = sub.GetNextSubFeature()
+        sub = call(sub, "GetNextSubFeature")
     return None
 
 
 def read_extrude(feat, operation, report):
-    d = feat.GetDefinition()
+    d = call(feat, "GetDefinition")
     out = {
         "kind": "extrude",
         "name": feat.Name,
@@ -203,7 +240,7 @@ def read_extrude(feat, operation, report):
     if out["bothDirections"]:
         out["dir2"] = _extrude_dir(d, False)
     try:
-        if d.IsThinFeature():
+        if call(d, "IsThinFeature"):
             report.append(f"'{feat.Name}': thin-feature extrude, rebuilt as a solid extrude")
     except Exception:
         pass
@@ -211,47 +248,47 @@ def read_extrude(feat, operation, report):
 
 
 def _extrude_dir(d, forward):
-    code = int(d.GetEndCondition(forward))
+    code = int(call(d, "GetEndCondition", forward))
     out = {"end": END_CONDITIONS.get(code, f"UNKNOWN_{code}"), "endCode": code,
-           "depth": float(d.GetDepth(forward))}
-    if d.GetDraftWhileExtruding(forward):
-        out["draftAngle"] = float(d.GetDraftAngle(forward))
-        out["draftOutward"] = bool(d.GetDraftOutward(forward))
+           "depth": float(call(d, "GetDepth", forward))}
+    if call(d, "GetDraftWhileExtruding", forward):
+        out["draftAngle"] = float(call(d, "GetDraftAngle", forward))
+        out["draftOutward"] = bool(call(d, "GetDraftOutward", forward))
     return out
 
 
 def read_revolve(app, model, feat, operation, report):
-    d = feat.GetDefinition()
+    d = call(feat, "GetDefinition")
     out = {
         "kind": "revolve",
         "name": feat.Name,
         "operation": operation,
         "sketch": profile_sketch_name(feat),
         "type": REVOLVE_TYPES.get(int(d.Type), f"UNKNOWN_{int(d.Type)}"),
-        "angle1": float(d.GetRevolutionAngle(True)),
-        "angle2": float(d.GetRevolutionAngle(False)),
+        "angle1": float(call(d, "GetRevolutionAngle", True)),
+        "angle2": float(call(d, "GetRevolutionAngle", False)),
         "reverse": bool(d.ReverseDirection),
         "merge": bool(getattr(d, "Merge", True)),
         "axis": None,
     }
-    d.AccessSelections(model, None)
+    call(d, "AccessSelections", model, None)
     try:
         axis = d.Axis
         try:  # sketch line or centerline
-            sk = axis.GetSketch()
-            to_model = Xform(app, sk.ModelToSketchTransform.Inverse())
+            sk = call(axis, "GetSketch")
+            to_model = Xform(app, call(sk.ModelToSketchTransform, "Inverse"))
             out["axis"] = {"type": "sketchLine",
-                           "start": to_model.point(_xyz(axis.GetStartPoint2())),
-                           "end": to_model.point(_xyz(axis.GetEndPoint2()))}
+                           "start": to_model.point(_xyz(call(axis, "GetStartPoint2"))),
+                           "end": to_model.point(_xyz(call(axis, "GetEndPoint2")))}
         except Exception:
             report.append(f"'{feat.Name}': revolve axis isn't a sketch line, which stage 1 can't rebuild")
     finally:
-        d.ReleaseSelectionAccess()
+        call(d, "ReleaseSelectionAccess")
     return out
 
 
 def read_ref_plane(app, feat):
-    plane = feat.GetSpecificFeature2()
+    plane = call(feat, "GetSpecificFeature2")
     xf = Xform(app, plane.Transform)
     return {"kind": "plane", "name": feat.Name,
             "origin": xf.point([0, 0, 0]), "normal": xf.vector([0, 0, 1]), "xDir": xf.vector([1, 0, 0])}
@@ -259,7 +296,7 @@ def read_ref_plane(app, feat):
 
 def mass_properties(model):
     try:
-        mp = model.Extension.CreateMassProperty()
+        mp = call(model.Extension, "CreateMassProperty")
         return {"volume": float(mp.Volume), "surfaceArea": float(mp.SurfaceArea),
                 "centerOfMass": [float(c) for c in mp.CenterOfMass]}
     except Exception as e:
@@ -269,11 +306,11 @@ def mass_properties(model):
 def walk_tree(app, model):
     items, report = [], []
     seen_sketches = set()
-    feat = model.FirstFeature()
+    feat = call(model, "FirstFeature")
     while feat is not None:
-        ftype, name = feat.GetTypeName2(), feat.Name
+        ftype, name = call(feat, "GetTypeName2"), feat.Name
         try:
-            if feat.IsSuppressed():
+            if call(feat, "IsSuppressed"):
                 report.append(f"'{name}': suppressed, skipped")
             elif ftype in SILENT_TYPES:
                 pass
@@ -285,12 +322,12 @@ def walk_tree(app, model):
                     seen_sketches.add(name)
             elif ftype in EXTRUDE_TYPES or ftype in REVOLVE_TYPES_BY_NAME:
                 # The profile sketch is a sub-feature; emit it just before the feature.
-                sub = feat.GetFirstSubFeature()
+                sub = call(feat, "GetFirstSubFeature")
                 while sub is not None:
-                    if sub.GetTypeName2() == "ProfileFeature" and sub.Name not in seen_sketches:
+                    if call(sub, "GetTypeName2") == "ProfileFeature" and sub.Name not in seen_sketches:
                         items.append(read_sketch(app, sub, report))
                         seen_sketches.add(sub.Name)
-                    sub = sub.GetNextSubFeature()
+                    sub = call(sub, "GetNextSubFeature")
                 if ftype in EXTRUDE_TYPES:
                     items.append(read_extrude(feat, EXTRUDE_TYPES[ftype], report))
                 else:
@@ -302,7 +339,7 @@ def walk_tree(app, model):
             report.append(f"'{name}' ({ftype}): couldn't read: {e}")
             if "--debug" in sys.argv:
                 traceback.print_exc()
-        feat = feat.GetNextFeature()
+        feat = call(feat, "GetNextFeature")
     return items, report
 
 
