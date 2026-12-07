@@ -13,12 +13,13 @@ It works in two steps:
 |---|---|
 | Reference planes parallel to Front/Top/Right | Offset plane |
 | Sketches: lines, arcs, circles, points, construction geometry | Sketch, with coincident, horizontal and vertical constraints |
+| Sketch splines | Exact control-point spline from SolidWorks' NURBS data. If Onshape rejects that, an interpolated spline through the same points, then (last resort) a chain of short lines; the report says which was used |
 | Boss-Extrude / Cut-Extrude: blind, through all, up to next, mid plane, both directions, draft | Extrude (new / add / remove) |
 | Revolved Boss / Revolved Cut about a sketch line | Revolve (full, one direction, symmetric, two directions) |
 | Constant-radius fillets on edges or faces | Fillet (edges found in Onshape by points sampled on each SolidWorks edge) |
 | Chamfers: equal distance, distance-distance, angle-distance | Chamfer |
 
-Everything else (variable/face/full-round fillets, vertex chamfers, shells, Hole Wizard, patterns, mirrors, sweeps, lofts, splines, sketch dimensions) is skipped and listed in the report. Those come in later stages.
+Everything else (variable/face/full-round fillets, vertex chamfers, shells, Hole Wizard, patterns, mirrors, sweeps, lofts, sketch text, sketch dimensions) is skipped and listed in the report. Those come in later stages.
 
 The part is rotated so SolidWorks' Front, Top and Right planes land on Onshape's Front, Top and Right planes (SolidWorks is Y-up, Onshape is Z-up).
 

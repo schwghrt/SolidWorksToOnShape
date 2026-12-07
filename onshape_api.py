@@ -69,6 +69,9 @@ class OnshapeClient:
         body = {"btType": "BTFeatureDefinitionCall-1406", "feature": feature}
         return self._call("POST", f"/partstudios/d/{did}/w/{wid}/e/{eid}/features", json=body)
 
+    def delete_feature(self, did: str, wid: str, eid: str, fid: str) -> None:
+        self._call("DELETE", f"/partstudios/d/{did}/w/{wid}/e/{eid}/features/featureid/{fid}")
+
     def get_features(self, did: str, wid: str, eid: str) -> dict:
         return self._call("GET", f"/partstudios/d/{did}/w/{wid}/e/{eid}/features")
 

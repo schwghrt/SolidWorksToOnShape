@@ -116,3 +116,52 @@ def test_edge_lookup_script_lists_points_in_onshape_coordinates():
     script = rb.fs_find_edges([[rb.sw_to_onshape([0.0, 0.0, 0.01]), rb.sw_to_onshape([0.1, 0.0, 0.01])]])
     assert "vector(0.0, -0.01, 0.0)" in script and "vector(0.1, -0.01, 0.0)" in script
     assert "qAllModifiableSolidBodies" in script and "qContainsPoint" in script
+
+
+# ----------------------------------------------------------------------------- splines
+
+QUAD = {"type": "spline", "degree": 2, "controlPoints": [[0, 0, 0], [1, 2, 0], [2, 0, 0]],
+        "knots": [0, 0, 0, 1, 1, 1], "weights": None, "through": [[0, 0, 0], [1, 1, 0], [2, 0, 0]],
+        "start": [0, 0, 0], "end": [2, 0, 0]}
+
+
+def test_nurbs_point_matches_bezier():
+    # Quadratic Bezier: midpoint = 0.25*P0 + 0.5*P1 + 0.25*P2
+    p = rb.nurbs_point(2, QUAD["controlPoints"], QUAD["knots"], None, 0.5)
+    assert all(math.isclose(a, b) for a, b in zip(p, [1.0, 1.0, 0.0]))
+    # Rational: a quarter circle as a weighted quadratic
+    w = [1, math.sqrt(0.5), 1]
+    q = rb.nurbs_point(2, [[1, 0, 0], [1, 1, 0], [0, 1, 0]], [0, 0, 0, 1, 1, 1], w, 0.5)
+    assert math.isclose(math.hypot(q[0], q[1]), 1.0)
+
+
+def test_spline_modes():
+    frame = rb.Frame([0, 0, 0], [0, 0, 1], [1, 0, 0])
+    line = {"type": "line", "start": [2, 0, 0], "end": [0, 0, 0]}
+    ents, cons = rb.sketch_entities({"entities": [QUAD, line]}, frame, [0, 0, 1], "controlpoint")
+    g = ents[0]["geometry"]
+    assert g["btType"].startswith("BTCurveGeometryControlPointSpline") and g["controlPoints"] == [0, 0, 1, 2, 2, 0]
+    assert ents[0]["startParam"] == 0 and ents[0]["endParam"] == 1
+    assert sum(c["constraintType"] == "COINCIDENT" for c in cons) == 2   # closed with the line
+    ents, _ = rb.sketch_entities({"entities": [QUAD]}, frame, [0, 0, 1], "interpolated")
+    assert ents[0]["geometry"]["interpolationPoints"] == [0, 0, 1, 1, 2, 0]
+    ents, cons = rb.sketch_entities({"entities": [QUAD, line]}, frame, [0, 0, 1], "polyline")
+    assert len(ents) == 49 and all(e["geometry"]["btType"].startswith("BTCurveGeometryLine") for e in ents)
+
+
+def test_spline_format_falls_back_when_onshape_rejects_it():
+    class Picky(rb.DryRunBackend):
+        def add(self, feature):
+            types = [e["geometry"]["btType"] for e in feature.get("entities", []) if "geometry" in e]
+            if any("ControlPoint" in t for t in types):
+                raise rb.OnshapeError("HTTP 400: bad spline")
+            fid, _ = super().add(feature)
+            return fid, ("ERROR" if any("Interpolated" in t for t in types) else "OK")
+
+    backend = Picky()
+    r = rb.Rebuilder(backend, dry_run=True)
+    sk = {"kind": "sketch", "name": "S", "plane": {"origin": [0, 0, 0], "normal": [0, 0, 1], "xDir": [1, 0, 0]},
+          "entities": [QUAD], "skipped": []}
+    r.do_sketch(sk)
+    assert r.spline_mode == "polyline" and len(backend.features) == 1
+    assert any("many short lines" in p for p in r.problems)

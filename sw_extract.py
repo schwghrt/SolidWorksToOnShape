@@ -280,6 +280,8 @@ def read_sketch(app, feat, report):
                         # +1 = counterclockwise about the sketch normal, -1 = clockwise
                         "ccw": call(seg, "GetRotationDir") == 1,
                     })
+            elif kind == SEG_SPLINE:
+                out["entities"].append(read_spline(seg, to_model, out["plane"], construction, report, feat.Name))
             else:
                 name = {SEG_ELLIPSE: "ellipse", SEG_SPLINE: "spline", SEG_TEXT: "text",
                         SEG_PARABOLA: "parabola"}.get(kind, f"segment type {kind}")
@@ -290,6 +292,7 @@ def read_sketch(app, feat, report):
     used = []
     for e in out["entities"]:
         used += [e[k] for k in ("start", "end", "center") if k in e]
+        used += e.get("through", []) + e.get("controlPoints", [])
     for pt in call(sketch, "GetSketchPoints2") or ():
         at = to_model.point(_xyz(pt))
         if not any(math.dist(at, u) < 1e-9 for u in used):
@@ -297,6 +300,80 @@ def read_sketch(app, feat, report):
             used.append(at)
     if out["skipped"]:
         report.append(f"Sketch '{feat.Name}': skipped {', '.join(sorted(set(out['skipped'])))}")
+    return out
+
+
+def _out_array(obj, name):
+    """Read an array from a SolidWorks method with an [out] array argument.
+
+    pywin32 usually returns (result, array) for these; some type libraries
+    return the array directly.
+    """
+    res = call(obj, name)
+    if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], (bool, int)) and \
+            isinstance(res[1], (tuple, list)):
+        return [float(v) for v in res[1]]
+    if isinstance(res, (tuple, list)):
+        return [float(v) for v in res]
+    raise RuntimeError(f"{name} returned {type(res).__name__}")
+
+
+def _coplanar_all(points, plane, tol=1e-7):
+    n, o = plane["normal"], plane["origin"]
+    return all(abs(sum((p[i] - o[i]) * n[i] for i in range(3))) < tol for p in points)
+
+
+def read_spline(seg, to_model, plane, construction, report, sketch_name):
+    """A sketch spline: its exact NURBS data when SolidWorks gives it, plus its through points.
+
+    Control points are returned in model space. Whether ICurve data comes in
+    sketch or model space is decided by which reading lies in the sketch plane.
+    """
+    out = {"type": "spline", "construction": construction}
+
+    # Through points (what the user dragged in SolidWorks) - always kept as a fallback.
+    through = []
+    try:
+        raw = call(seg, "GetPoints2")
+        raw = list(raw or ())
+        if raw and isinstance(raw[0], (int, float)):
+            through = [to_model.point(raw[i:i + 3]) for i in range(0, len(raw) - 2, 3)]
+        else:
+            through = [to_model.point(_xyz(p)) for p in raw]
+    except Exception as e:
+        report.append(f"Sketch '{sketch_name}': couldn't read spline points ({e})")
+    if through:
+        out["through"] = through
+        out["start"], out["end"] = through[0], through[-1]
+
+    # Exact NURBS.
+    try:
+        curve = call(seg, "GetCurve")
+        spd = call(curve, "GetBCurveParams5", False, False, True, False)
+        dim, order = int(spd.Dimension), int(spd.Order)
+        cps = _out_array(spd, "GetControlPoints")
+        knots = _out_array(spd, "GetKnots")
+        pts = [cps[i:i + dim] for i in range(0, len(cps) - dim + 1, dim)]
+        weights = [p[3] for p in pts] if dim == 4 else None
+        xyz = [p[:3] for p in pts]
+        as_model = xyz
+        as_sketch = [to_model.point(p) for p in xyz]
+        if _coplanar_all(as_model, plane) and not _coplanar_all(as_sketch, plane):
+            ctrl = as_model
+        elif _coplanar_all(as_sketch, plane) and not _coplanar_all(as_model, plane):
+            ctrl = as_sketch
+        elif through:   # both or neither lie in the plane: pick the one that starts where the spline starts
+            ctrl = min((as_model, as_sketch), key=lambda c: math.dist(c[0], through[0]) + math.dist(c[-1], through[-1]))
+        else:
+            ctrl = as_sketch
+        out.update({"degree": order - 1, "controlPoints": ctrl, "knots": knots, "weights": weights,
+                    "periodic": bool(getattr(spd, "Periodic", False))})
+        if not through:
+            out["start"], out["end"] = ctrl[0], ctrl[-1]
+    except Exception as e:
+        report.append(f"Sketch '{sketch_name}': no exact spline data ({e}); using its through points")
+    if "controlPoints" not in out and "through" not in out:
+        raise RuntimeError("spline has neither curve data nor points")
     return out
 
 

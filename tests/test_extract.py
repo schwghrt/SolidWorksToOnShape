@@ -230,3 +230,35 @@ def test_edge_uses_only_vertices_when_curve_samples_land_elsewhere():
     off = Curve((5, 5, 5), (6, 6, 6))
     pts = sx.edge_points(Edge((0, 0, 0), (1, 0, 0), curve=off))
     assert pts == [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]
+
+
+class SplineData:
+    Dimension, Order, Periodic = 3, 3, False
+
+    def GetControlPoints(self):
+        return (True, (0.0, 0.0, 0.0, 0.01, 0.02, 0.0, 0.02, 0.0, 0.0))
+
+    def GetKnots(self):
+        return (True, (0.0, 0.0, 0.0, 1.0, 1.0, 1.0))
+
+
+class SplineCurve:
+    def GetBCurveParams5(self, cubic, nonrational, nonperiodic, closed):
+        return SplineData()
+
+
+class SplineSeg:
+    GetType = 3
+    ConstructionGeometry = False
+    GetCurve = SplineCurve()
+    GetPoints2 = (0.0, 0.0, 0.0, 0.01, 0.01, 0.0, 0.02, 0.0, 0.0)
+
+
+def test_spline_read_with_control_points_in_sketch_space():
+    # Sketch offset 5 mm along Z: sketch-space control points must be moved into the plane.
+    sketch = Feature("Sketch9", "ProfileFeature", specific=Sketch([SplineSeg()], offset=[0, 0, 0.005]))
+    items, report = sx.walk_tree(App(), Model([sketch]))
+    sp = items[0]["entities"][0]
+    assert sp["type"] == "spline" and sp["degree"] == 2 and sp["knots"] == [0, 0, 0, 1, 1, 1]
+    assert sp["controlPoints"][1] == [0.01, 0.02, 0.005] and sp["through"][1] == [0.01, 0.01, 0.005]
+    assert report == []

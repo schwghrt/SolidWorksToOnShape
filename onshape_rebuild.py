@@ -99,7 +99,41 @@ def deg(radians: float) -> str:
     return f"{round(math.degrees(radians), 6):g} deg"
 
 
-def sketch_entities(sk: dict, frame: Frame, sw_normal: Vec):
+# ----------------------------------------------------------------------------- splines
+
+SPLINE_MODES = ("controlpoint", "interpolated", "polyline")
+
+
+def nurbs_point(degree, ctrl, knots, weights, t):
+    """Evaluate a (rational) B-spline at t with de Boor's algorithm."""
+    n = len(ctrl) - 1
+    t = min(max(t, knots[degree]), knots[n + 1])
+    k = degree
+    while k < n and t >= knots[k + 1]:
+        k += 1
+    w = weights or [1.0] * len(ctrl)
+    dim = len(ctrl[0])
+    d = [[ctrl[j][i] * w[j] for i in range(dim)] + [w[j]] for j in range(k - degree, k + 1)]
+    for r in range(1, degree + 1):
+        for j in range(degree, r - 1, -1):
+            i = j + k - degree
+            denom = knots[i + degree - r + 1] - knots[i]
+            a = 0.0 if denom == 0 else (t - knots[i]) / denom
+            d[j] = [(1 - a) * d[j - 1][c] + a * d[j][c] for c in range(dim + 1)]
+    return [d[degree][c] / d[degree][dim] for c in range(dim)]
+
+
+def spline_samples(e, count=48):
+    """Points along a spline entity (model space), from its NURBS data or its through points."""
+    if e.get("controlPoints"):
+        deg, knots = e["degree"], e["knots"]
+        t0, t1 = knots[deg], knots[len(e["controlPoints"])]
+        return [nurbs_point(deg, e["controlPoints"], knots, e.get("weights"), t0 + (t1 - t0) * i / count)
+                for i in range(count + 1)]
+    return list(e.get("through", []))
+
+
+def sketch_entities(sk: dict, frame: Frame, sw_normal: Vec, spline_mode: str = "controlpoint"):
     """Build Onshape sketch entities + coincident/horizontal/vertical constraints."""
     entities, constraints, points = [], [], []   # points: (u, v, "id.start")
     flipped = dot(sw_normal, frame.normal) < 0   # arcs turn the other way if the plane normal flipped
@@ -158,6 +192,58 @@ def sketch_entities(sk: dict, frame: Frame, sw_normal: Vec):
                              "yCenter": cy, "xDir": 1.0, "yDir": 0.0, "clockwise": False},
             })
             points += [(s[0], s[1], start_id), (t[0], t[1], end_id), (cx, cy, f"{eid}.center")]
+        elif kind == "spline":
+            n["spline"] = n.get("spline", 0) + 1
+            eid = f"spline{n['spline']}"
+            construction = e.get("construction", False)
+            mode = spline_mode
+            if mode == "controlpoint" and not e.get("controlPoints"):
+                mode = "interpolated"
+            if mode == "interpolated" and len(e.get("through") or []) < 2:
+                mode = "polyline"
+            if mode == "controlpoint":
+                deg, knots = e["degree"], e["knots"]
+                k0, k1 = knots[0], knots[-1]
+                span = (k1 - k0) or 1.0
+                norm_knots = [(k - k0) / span for k in knots]
+                uv = [frame.uv(p) for p in e["controlPoints"]]
+                geom = {"btType": "BTCurveGeometryControlPointSpline-2197", "degree": deg,
+                        "isPeriodic": False, "isRational": bool(e.get("weights")),
+                        "controlPoints": [c for p in uv for c in p], "knots": norm_knots}
+                if e.get("weights"):
+                    geom["weights"] = list(e["weights"])
+                entities.append({"btType": "BTMSketchCurveSegment-155", "entityId": eid,
+                                 "isConstruction": construction,
+                                 "startPointId": f"{eid}.start", "endPointId": f"{eid}.end",
+                                 "startParam": norm_knots[deg], "endParam": norm_knots[len(uv)],
+                                 "geometry": geom})
+                ends = (uv[0], uv[-1])
+            elif mode == "interpolated":
+                uv = [frame.uv(p) for p in e["through"]]
+                entities.append({"btType": "BTMSketchCurveSegment-155", "entityId": eid,
+                                 "isConstruction": construction,
+                                 "startPointId": f"{eid}.start", "endPointId": f"{eid}.end",
+                                 "startParam": 0.0, "endParam": 1.0,
+                                 "geometry": {"btType": "BTCurveGeometryInterpolatedSpline-116",
+                                              "isPeriodic": False,
+                                              "interpolationPoints": [c for p in uv for c in p]}})
+                ends = (uv[0], uv[-1])
+            else:  # polyline: always accepted, close to the curve, but not a real spline
+                uv = [frame.uv(p) for p in spline_samples(e)]
+                for j, (a, b) in enumerate(zip(uv, uv[1:])):
+                    length = math.hypot(b[0] - a[0], b[1] - a[1])
+                    if length < TOL:
+                        continue
+                    lid = f"{eid}_seg{j}"
+                    entities.append({
+                        "btType": "BTMSketchCurveSegment-155", "entityId": lid, "isConstruction": construction,
+                        "startPointId": f"{lid}.start", "endPointId": f"{lid}.end",
+                        "startParam": 0.0, "endParam": length,
+                        "geometry": {"btType": "BTCurveGeometryLine-117", "pntX": a[0], "pntY": a[1],
+                                     "dirX": (b[0] - a[0]) / length, "dirY": (b[1] - a[1]) / length}})
+                    points += [(a[0], a[1], f"{lid}.start"), (b[0], b[1], f"{lid}.end")]
+                continue
+            points += [(ends[0][0], ends[0][1], f"{eid}.start"), (ends[1][0], ends[1][1], f"{eid}.end")]
         elif kind == "point":
             eid = next_id("point")
             x, y = frame.uv(e["at"])
@@ -307,6 +393,9 @@ class LiveBackend:
     def fs(self, script):
         return self.c.eval_featurescript(self.did, self.wid, self.eid, script)
 
+    def delete(self, fid):
+        self.c.delete_feature(self.did, self.wid, self.eid, fid)
+
 
 class DryRunBackend:
     """No network: records the features and fakes the lookups Onshape would answer."""
@@ -319,6 +408,9 @@ class DryRunBackend:
         fid = f"F{self.n}"
         self.features.append({"featureId": fid, **feature})
         return fid, "DRY_RUN"
+
+    def delete(self, fid):
+        self.features = [f for f in self.features if f["featureId"] != fid]
 
     def fs(self, script):
         if "evPlane" in script:
@@ -339,6 +431,7 @@ class Rebuilder:
         self.plane_fids = []      # Onshape feature ids of planes we created
         self.local_planes = {}    # name -> frame dict (for dry-run lookup)
         self.has_body = False
+        self.spline_mode = "controlpoint"
         self.log, self.problems = [], []
 
     def note(self, msg):
@@ -400,13 +493,36 @@ class Rebuilder:
         if not isinstance(found, dict):
             raise OnshapeError(f"unexpected plane lookup result: {str(found)[:300]}")
         frame = Frame(found["origin"], found["normal"], found["x"])
-        model_entities = [{**e, **{k: sw_to_onshape(e[k]) for k in ("start", "end", "center", "at") if k in e}}
+        model_entities = [{**e,
+                           **{k: sw_to_onshape(e[k]) for k in ("start", "end", "center", "at") if k in e},
+                           **{k: [sw_to_onshape(p) for p in e[k]] for k in ("through", "controlPoints")
+                              if e.get(k)}}
                           for e in it["entities"]]
-        entities, constraints = sketch_entities({"entities": model_entities}, frame, normal)
-        feat = {"btType": "BTMSketch-151", "featureType": "newSketch", "name": it["name"],
-                "parameters": [q_ids("sketchPlane", [found["id"]])],
-                "entities": entities, "constraints": constraints}
-        fid, status = self.b.add(feat)
+        has_spline = any(e["type"] == "spline" for e in model_entities)
+        modes = SPLINE_MODES[SPLINE_MODES.index(self.spline_mode):] if has_spline else (self.spline_mode,)
+        fid = status = None
+        for mode in modes:
+            entities, constraints = sketch_entities({"entities": model_entities}, frame, normal, mode)
+            feat = {"btType": "BTMSketch-151", "featureType": "newSketch", "name": it["name"],
+                    "parameters": [q_ids("sketchPlane", [found["id"]])],
+                    "entities": entities, "constraints": constraints}
+            try:
+                fid, status = self.b.add(feat)
+            except OnshapeError as e:
+                if mode == modes[-1]:
+                    raise
+                print(f"    Onshape rejected the {mode} spline format ({str(e)[:120]}); trying the next one")
+                continue
+            if has_spline and status == "ERROR" and mode != modes[-1]:
+                print(f"    the {mode} spline format gave a sketch error; trying the next one")
+                self.b.delete(fid)
+                continue
+            if has_spline and mode != self.spline_mode:
+                self.note(f"Splines are rebuilt as {'interpolated splines' if mode == 'interpolated' else 'many short lines'} "
+                          f"(Onshape didn't accept the exact format)")
+            if has_spline:
+                self.spline_mode = mode
+            break
         lines = []
         for src, ent in zip([e for e in model_entities if e["type"] == "line"],
                             [e for e in entities if e["entityId"].startswith("line")]):
