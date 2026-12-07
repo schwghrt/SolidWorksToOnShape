@@ -398,6 +398,58 @@ def fs_find_edges(point_sets):
 }}"""
 
 
+def fs_match_bodies(targets):
+    """Match SolidWorks bodies (Onshape-space centroid in m, volume in m^3) to Onshape solid bodies.
+
+    Each target takes the unmatched body with the closest centroid, with volume
+    as a tie-breaker. Returns every body's id, which ones matched, and how well.
+    """
+    rows = ", ".join(f"[{fs_vec(t['centroid'])} * meter, {float(t.get('volume') or 0)!r}]" for t in targets)
+    return f"""function(context is Context, queries is map)
+{{
+    var bodies = evaluateQuery(context, qAllModifiableSolidBodies());
+    var info = [];
+    for (var b in bodies)
+    {{
+        info = append(info, {{ "c" : evApproximateCentroid(context, {{ "entities" : b }}),
+                               "v" : evVolume(context, {{ "entities" : b }}) / (meter ^ 3) }});
+    }}
+    var used = {{}};
+    var matches = [];
+    for (var t in [{rows}])
+    {{
+        var best = -1;
+        var bestScore = inf;
+        for (var i = 0; i < size(info); i += 1)
+        {{
+            if (used[i] == true)
+                continue;
+            var ratio = t[1] > 0 ? info[i].v / t[1] : 1;
+            var score = norm(info[i].c - t[0]) / meter * 1000 + 10 * abs(ratio - 1);
+            if (score < bestScore)
+            {{
+                best = i;
+                bestScore = score;
+            }}
+        }}
+        if (best < 0)
+        {{
+            matches = append(matches, {{ "index" : -1 }});
+            continue;
+        }}
+        used[best] = true;
+        matches = append(matches, {{ "index" : best, "gap" : norm(info[best].c - t[0]) / meter,
+                                     "ratio" : t[1] > 0 ? info[best].v / t[1] : 1 }});
+    }}
+    var ids = [];
+    for (var b in bodies)
+    {{
+        ids = append(ids, transientQueriesToStrings(b));
+    }}
+    return {{ "ids" : ids, "matches" : matches }};
+}}"""
+
+
 # ----------------------------------------------------------------------------- backends
 
 class LiveBackend:
@@ -436,6 +488,10 @@ class DryRunBackend:
             return "PLANE"   # handled by caller in dry-run
         if "qSketchRegion" in script:
             return ["REGIONS"]
+        if "evApproximateCentroid" in script:
+            n = script.count("* meter, ")
+            return {"ids": [f"BODY{i}" for i in range(n + 1)],
+                    "matches": [{"index": i, "gap": 0, "ratio": 1} for i in range(n)]}
         if "qContainsPoint" in script:
             return [{"ids": ["EDGE"], "gap": 0} for _ in range(script.count("[vector("))]
         return ["EDGE"]
@@ -745,11 +801,49 @@ class Rebuilder:
                                   "name": it["name"], "parameters": params})
         self.log.append((it["name"], "chamfer", status))
 
+    # body delete/keep ---------------------------------------------------
+    def do_delete_bodies(self, it):
+        targets = [{"centroid": sw_to_onshape(b["centroid"]), "volume": b.get("volume")}
+                   for b in it.get("bodies", []) if b.get("centroid")]
+        what = "Body-Keep" if it.get("keep") else "Body-Delete"
+        if not targets:
+            self.note(f"{what} '{it['name']}': no bodies were read from SolidWorks, skipped")
+            return
+        res = self.b.fs(fs_match_bodies(targets)) or {}
+        ids = [i[0] if isinstance(i, list) else i for i in (res.get("ids") or [])]
+        matched, doubtful = set(), []
+        for t, m in zip(it["bodies"], res.get("matches") or []):
+            idx = int(m.get("index", -1)) if isinstance(m, dict) else -1
+            label = t.get("name") or "a body"
+            if idx < 0 or idx >= len(ids):
+                doubtful.append(f"{label}: no body left to match")
+                continue
+            matched.add(idx)
+            gap, ratio = float(m.get("gap") or 0), float(m.get("ratio") or 1)
+            if gap > 0.5e-3 or abs(ratio - 1) > 0.1:
+                doubtful.append(f"{label}: closest Onshape body is {gap * 1000:.2f} mm off, "
+                                f"{ratio * 100:.0f}% of its volume")
+        if len(matched) < len(targets) and it.get("keep"):
+            self.note(f"{what} '{it['name']}': not every kept body was found, so nothing was deleted "
+                      f"({'; '.join(doubtful)})")
+            return
+        delete = [ids[i] for i in range(len(ids)) if (i not in matched) == bool(it.get("keep"))]
+        if doubtful:
+            self.note(f"{what} '{it['name']}': check which bodies it removed ({'; '.join(doubtful)})")
+        if not delete:
+            self.note(f"{what} '{it['name']}': no bodies to delete in Onshape, skipped")
+            return
+        fid, status = self.b.add({"btType": "BTMFeature-134", "featureType": "deleteBodies",
+                                  "name": it["name"], "parameters": [q_ids("entities", delete)]})
+        print(f"    deletes {len(delete)} of {len(ids)} bodies")
+        self.log.append((it["name"], "body delete", status))
+
     # driver -------------------------------------------------------------
     def run(self, data):
         handlers = {"plane": self.do_plane, "sketch": self.do_sketch,
                     "extrude": self.do_extrude, "revolve": self.do_revolve,
-                    "fillet": self.do_fillet, "chamfer": self.do_chamfer}
+                    "fillet": self.do_fillet, "chamfer": self.do_chamfer,
+                    "deleteBodies": self.do_delete_bodies}
         for it in data["features"]:
             kind = it["kind"]
             if kind == "unsupported":

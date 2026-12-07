@@ -205,3 +205,26 @@ def test_second_run_reuses_the_document(tmp_path, monkeypatch):
     rb.main([str(src)])
     assert fake.log == ["create_document", "create_part_studio", "delete E1"]
     assert json.loads((tmp_path / "Plate.onshape.json").read_text())["eid"] == "E2"
+
+
+class BodyBackend(rb.DryRunBackend):
+    def fs(self, script):
+        if "evApproximateCentroid" in script:
+            return {"ids": ["MAIN", "TEXT1", "TEXT2"], "matches": [{"index": 0, "gap": 1e-5, "ratio": 1.01}]}
+        return super().fs(script)
+
+
+def test_body_keep_deletes_every_other_body():
+    b = BodyBackend()
+    r = rb.Rebuilder(b)
+    r.run({"features": [{"kind": "deleteBodies", "name": "Body-Delete/Keep 1", "keep": True,
+                         "bodies": [{"name": "Boss-Extrude1", "centroid": [0, 0.001, 0.003], "volume": 6e-6}]}]})
+    assert params(b.features[0])["entities"] == ["TEXT1", "TEXT2"] and r.problems == []
+
+
+def test_body_delete_deletes_only_the_named_body():
+    b = BodyBackend()
+    r = rb.Rebuilder(b)
+    r.run({"features": [{"kind": "deleteBodies", "name": "Body-Delete1", "keep": False,
+                         "bodies": [{"name": "Boss-Extrude1", "centroid": [0, 0.001, 0.003], "volume": 6e-6}]}]})
+    assert params(b.features[0])["entities"] == ["MAIN"]

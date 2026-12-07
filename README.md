@@ -18,6 +18,7 @@ It works in two steps:
 | Revolved Boss / Revolved Cut about a sketch line | Revolve (full, one direction, symmetric, two directions) |
 | Constant-radius fillets on edges or faces | Fillet (edges found in Onshape by points sampled on each SolidWorks edge) |
 | Chamfers: equal distance, distance-distance, angle-distance | Chamfer |
+| Body-Delete/Keep | Delete bodies (bodies matched in Onshape by centroid and volume; with Keep, every other solid is deleted. If a kept body isn't found, nothing is deleted and the report says so) |
 
 Everything else (variable/face/full-round fillets, vertex chamfers, shells, Hole Wizard, patterns, mirrors, sweeps, lofts, sketch text, sketch dimensions) is skipped and listed in the report. Those come in later stages.
 
