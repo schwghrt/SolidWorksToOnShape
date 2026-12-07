@@ -721,6 +721,7 @@ class Rebuilder:
     def __init__(self, backend, dry_run=False):
         self.b, self.dry = backend, dry_run
         self.fids = {}            # SolidWorks feature name -> Onshape feature id
+        self.skipped_features = set()
         add = backend.add
 
         def add_and_remember(feature):
@@ -1065,10 +1066,12 @@ class Rebuilder:
         if not bodies:
             self.note(f"{what} '{it['name']}': no bodies were read from SolidWorks, skipped")
             return
-        by_feature, unnamed = [], []
+        by_feature, unnamed, never_built = [], [], []
         for b in bodies:
             feat = BODY_NAME_RE.match(b.get("name") or "").group(1)
-            if feat in self.fids:
+            if feat in self.skipped_features and not it.get("keep"):
+                never_built.append(b.get("name"))   # nothing to delete: it was never rebuilt
+            elif feat in self.fids:
                 if self.fids[feat] not in by_feature:
                     by_feature.append(self.fids[feat])
             else:
@@ -1083,7 +1086,10 @@ class Rebuilder:
             else:
                 queries += [f'qTransient("{i}")' for i in found]
         if not queries:
-            self.note(f"{what} '{it['name']}': none of its bodies were found in Onshape, skipped")
+            if never_built and not unnamed:
+                print(f"    nothing to delete: {', '.join(never_built)} wasn't rebuilt")
+            else:
+                self.note(f"{what} '{it['name']}': none of its bodies were found in Onshape, skipped")
             return
         named = f"qUnion([{', '.join(queries)}])"
         expr = f"qSubtraction(qAllModifiableSolidBodies(), {named})" if it.get("keep") else named
@@ -1119,6 +1125,7 @@ class Rebuilder:
         for it in data["features"]:
             kind = it["kind"]
             if kind == "unsupported":
+                self.skipped_features.add(it["name"])
                 self.note(f"'{it['name']}' ({it['swType']}) isn't supported yet, skipped")
                 continue
             print(f"- {kind}: {it['name']}")
