@@ -11,6 +11,7 @@ Orientation: SolidWorks is Y-up and Onshape is Z-up, so the part is rotated
 so that SolidWorks' Front/Top/Right planes land on Onshape's Front/Top/Right.
 
 Usage:
+    python onshape_rebuild.py                                       # pick the .features.json in a dialog
     python onshape_rebuild.py bracket.features.json                 # new document
     python onshape_rebuild.py bracket.features.json --document-url "<Onshape URL>"
     python onshape_rebuild.py bracket.features.json --dry-run       # no API calls; writes the feature JSON
@@ -504,6 +505,22 @@ def compare_mass(sw: dict, onshape: dict) -> list[str]:
 
 # ----------------------------------------------------------------------------- main
 
+def pick_json():
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+    except ImportError:
+        print("Error: no file dialog available; pass the .features.json path.", file=sys.stderr)
+        return None
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    chosen = filedialog.askopenfilename(title="Choose the .features.json written by sw_extract.py",
+                                        filetypes=[("Feature tree JSON", "*.features.json"), ("JSON", "*.json")])
+    root.destroy()
+    return Path(chosen) if chosen else None
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description="Rebuild a SolidWorks feature tree (from sw_extract.py) in Onshape.")
     p.add_argument("json", type=Path, nargs="?", help="Feature JSON written by sw_extract.py")
@@ -523,7 +540,15 @@ def main(argv=None) -> int:
             print(json.dumps(c.get_features(*m.groups()), indent=2))
             return 0
         if not args.json:
-            p.error("give the .features.json file from sw_extract.py")
+            args.json = pick_json()
+            if args.json is None:
+                print("No file selected.")
+                return 2
+        if not args.json.is_file():
+            print(f"Error: file not found: {args.json.resolve()}\n"
+                  "sw_extract.py saves the .features.json next to the .SLDPRT file; "
+                  "its 'Wrote ...' line shows the full path.", file=sys.stderr)
+            return 2
 
         data = json.loads(args.json.read_text())
         if data.get("format") != "sw-feature-tree":
@@ -575,4 +600,7 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    code = main()
+    if len(sys.argv) == 1 and sys.stdin and sys.stdin.isatty():
+        input("\nPress Enter to close...")
+    sys.exit(code)
