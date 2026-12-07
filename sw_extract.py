@@ -131,6 +131,23 @@ def _wrap(value):
     return value
 
 
+def access_selections(definition, model):
+    """IFeatureData.AccessSelections(model, component) with an empty component.
+
+    A plain None reaches SolidWorks as an empty VARIANT, which it rejects with
+    "Type mismatch"; it wants a null IDispatch.
+    """
+    try:
+        import pythoncom
+        import win32com.client
+        null_component = win32com.client.VARIANT(pythoncom.VT_DISPATCH, None)
+    except ImportError:  # tests without pywin32
+        null_component = None
+    ok = call(definition, "AccessSelections", model, null_component)
+    if ok is False:
+        raise RuntimeError("SolidWorks refused AccessSelections")
+
+
 def _byref_int():
     import pythoncom
     import win32com.client
@@ -347,7 +364,7 @@ def read_revolve(app, model, feat, operation, report):
         "merge": bool(getattr(d, "Merge", True)),
         "axis": None,
     }
-    call(d, "AccessSelections", model, None)
+    access_selections(d, model)
     try:
         axis = d.Axis
         try:  # sketch line or centerline
@@ -446,7 +463,7 @@ def selected_edges(d, report, feat_name):
 
 def read_fillet(model, feat, report):
     d = call(feat, "GetDefinition")
-    call(d, "AccessSelections", model, None)   # rolls back so the original edges exist
+    access_selections(d, model)   # rolls back so the original edges exist
     try:
         kind = FILLET_KINDS.get(int(d.Type), f"UNKNOWN_{int(d.Type)}")
         out = {"kind": "fillet", "name": feat.Name, "filletType": kind,
@@ -461,7 +478,7 @@ def read_fillet(model, feat, report):
 
 def read_chamfer(model, feat, report):
     d = call(feat, "GetDefinition")
-    call(d, "AccessSelections", model, None)
+    access_selections(d, model)
     try:
         kind = CHAMFER_KINDS.get(int(d.Type), f"UNKNOWN_{int(d.Type)}")
         out = {"kind": "chamfer", "name": feat.Name, "chamferType": kind,
@@ -543,7 +560,8 @@ def walk_tree(app, model):
                 items.append({"kind": "unsupported", "name": name, "swType": ftype})
         except Exception as e:
             items.append({"kind": "unsupported", "name": name, "swType": ftype, "error": str(e)})
-            report.append(f"'{name}' ({ftype}): couldn't read: {e}")
+            where = traceback.extract_tb(e.__traceback__)[-1]
+            report.append(f"'{name}' ({ftype}): couldn't read: {e} [at line {where.lineno}: {where.line}]")
             if "--debug" in sys.argv:
                 traceback.print_exc()
         feat = call(feat, "GetNextFeature")
