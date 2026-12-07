@@ -1,25 +1,54 @@
-# SolidWorks part → Onshape importer
+# SolidWorks → Onshape
 
-`sw_to_onshape.py` uploads a `.sldprt` file to Onshape through the REST API, waits for Onshape to translate it into a native Part Studio, and prints the link.
+Rebuild a SolidWorks part's **feature tree** as native Onshape features, so the part keeps editable sketches and features in Onshape instead of arriving as dead geometry.
+
+It works in two steps:
+
+1. **`sw_extract.py`** runs on a Windows PC with SolidWorks installed. It opens the part through the SolidWorks API, reads the feature tree in order, and saves it as `<part>.features.json` in the same folder as the part.
+2. **`onshape_rebuild.py`** reads that file and adds each feature to an Onshape Part Studio through the Onshape REST API, with the same names and order. At the end it compares Onshape's volume and surface area with SolidWorks' numbers and writes `<part>.rebuild-report.txt`.
+
+## What's supported (stage 1)
+
+| SolidWorks | Onshape |
+|---|---|
+| Reference planes parallel to Front/Top/Right | Offset plane |
+| Sketches: lines, arcs, circles, points, construction geometry | Sketch, with coincident, horizontal and vertical constraints |
+| Boss-Extrude / Cut-Extrude: blind, through all, up to next, mid plane, both directions, draft | Extrude (new / add / remove) |
+| Revolved Boss / Revolved Cut about a sketch line | Revolve (full, one direction, symmetric, two directions) |
+
+Everything else (fillets, chamfers, shells, Hole Wizard, patterns, mirrors, sweeps, lofts, splines, sketch dimensions) is skipped and listed in the report. Those come in later stages.
+
+The part is rotated so SolidWorks' Front, Top and Right planes land on Onshape's Front, Top and Right planes (SolidWorks is Y-up, Onshape is Z-up).
 
 ## Setup
-1. Python 3.9+ and `pip install -r requirements.txt`
-2. Create an API key pair at https://cad.onshape.com/user/developer (needs read + write scope).
-3. Set them in your shell:
-   - macOS/Linux: `export ONSHAPE_ACCESS_KEY=...` and `export ONSHAPE_SECRET_KEY=...`
-   - Windows PowerShell: `$env:ONSHAPE_ACCESS_KEY="..."` and `$env:ONSHAPE_SECRET_KEY="..."`
-   - Windows, saved permanently (needed if you double-click the script): `setx ONSHAPE_ACCESS_KEY "..."` and `setx ONSHAPE_SECRET_KEY "..."`, then open a new window
+
+1. Python 3.9+ on Windows, then `pip install -r requirements.txt`.
+2. Create an Onshape API key pair at https://cad.onshape.com/user/developer (read + write).
+3. Save the keys, then open a new window:
+   ```
+   setx ONSHAPE_ACCESS_KEY "your-access-key"
+   setx ONSHAPE_SECRET_KEY "your-secret-key"
+   ```
 
 ## Usage
-Run it with no arguments, or double-click `sw_to_onshape.py` on Windows, and a file dialog opens so you can choose the `.sldprt` file. The part goes into a new document named after the file, and the window waits for Enter before closing so you can read the link.
 
-You can also pass the file and options on the command line:
 ```
-python sw_to_onshape.py bracket.SLDPRT                                  # new doc named "bracket"
-python sw_to_onshape.py bracket.SLDPRT --new-document "Bracket rev B"   # new doc, custom name
-python sw_to_onshape.py bracket.SLDPRT --document-url "<paste Onshape URL>"
-python sw_to_onshape.py bracket.SLDPRT --document-id <did> --workspace-id <wid>
+python sw_extract.py bracket.SLDPRT                 # or no argument to pick the file in a dialog
+python onshape_rebuild.py bracket.features.json     # builds into a new Onshape document (no argument: pick the file)
 ```
-Other options: `--no-wait`, `--timeout 600`, `--no-flatten`, `--base-url https://yourco.onshape.com` (Enterprise), `--force` (non-.sldprt files).
 
-Exit codes: 0 success, 1 API/translation error, 2 bad input or missing keys.
+Options for `onshape_rebuild.py`:
+- `--new-document "Bracket rev B"`: name the new document
+- `--document-url "<Onshape URL>"`: build into an existing document or Part Studio
+- `--dry-run`: no Onshape calls; writes the Onshape feature JSON it would send
+- `--dump-features "<Part Studio URL>"`: print the raw features of a Part Studio (handy for comparing with a feature made by hand)
+
+`onshape_rebuild.py` exits with 0 when everything was rebuilt, and 1 when something was skipped or failed (see the report).
+
+## Other script
+
+`sw_to_onshape.py` uploads the `.sldprt` file as-is and lets Onshape translate it. You get the geometry quickly but no feature tree.
+
+## Tests
+
+`python -m pytest tests` checks the geometry and feature JSON without SolidWorks or Onshape, using `examples/sample_plate.features.json`.

@@ -1,0 +1,489 @@
+#!/usr/bin/env python3
+"""
+sw_extract.py - Read a SolidWorks part's feature tree and save it as JSON.
+
+Runs on Windows with SolidWorks installed. It drives SolidWorks through its
+COM API (pip install pywin32), walks the FeatureManager tree in order, and
+writes every sketch and supported feature to a JSON file that
+onshape_rebuild.py turns into native Onshape features.
+
+All coordinates are written in the part's model space, in meters, so the
+rebuilder never needs to know SolidWorks' sketch coordinate conventions.
+
+Stage 1 reads: reference planes, sketches (lines, arcs, circles, points,
+construction geometry), boss/cut extrudes and boss/cut revolves. Anything
+else is recorded as "unsupported" with its type, so the rebuild report can
+list it.
+
+Usage:
+    python sw_extract.py                     # pick the .sldprt in a dialog
+    python sw_extract.py bracket.SLDPRT      # writes bracket.features.json
+    python sw_extract.py bracket.SLDPRT -o out.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+import traceback
+import time
+import types
+from datetime import datetime, timezone
+from pathlib import Path
+
+FORMAT_VERSION = 1
+
+# SolidWorks enum values (swconst)
+SW_DOC_PART = 1                  # swDocumentTypes_e.swDocPART
+SW_OPEN_SILENT = 1               # swOpenDocOptions_e.swOpenDocOptions_Silent
+SEG_LINE, SEG_ARC, SEG_ELLIPSE, SEG_SPLINE, SEG_TEXT, SEG_PARABOLA = range(6)  # swSketchSegments_e
+
+END_CONDITIONS = {               # swEndConditions_e
+    0: "BLIND", 1: "THROUGH_ALL", 2: "UP_TO_NEXT", 3: "UP_TO_VERTEX", 4: "UP_TO_SURFACE",
+    5: "OFFSET_FROM_SURFACE", 6: "MID_PLANE", 7: "UP_TO_BODY", 9: "THROUGH_ALL_BOTH",
+}
+REVOLVE_TYPES = {0: "ONE_DIRECTION", 1: "MID_PLANE", 2: "TWO_DIRECTIONS"}  # swRevolveType_e
+
+# Feature types handled in stage 1, by IFeature.GetTypeName2
+# Boss vs cut is read from IExtrudeFeatureData2.IsBossFeature; this map is only a fallback.
+EXTRUDE_TYPES = {"Extrusion": "ADD", "Boss": "ADD", "Cut": "REMOVE", "ICE": "REMOVE"}
+REVOLVE_TYPES_BY_NAME = {"Revolution": "ADD", "RevCut": "REMOVE"}
+
+# Tree items that carry no geometry and are skipped silently
+SILENT_TYPES = {
+    "OriginProfileFeature", "MaterialFolder", "DetailCabinet", "SensorFolder", "HistoryFolder",
+    "SelectionSetFolder", "CommentsFolder", "FavoriteFolder", "EqnFolder", "SolidBodyFolder",
+    "SurfaceBodyFolder", "DocsFolder", "InkMarkupFolder", "EnvFolder", "LiveSection",
+    "MateReferenceGroupFolder", "BlockFolder", "MarkupCommentFolder", "CutListFolder",
+    "RefAxisFolder", "AnnotationViews", "BurstGroup",
+}
+
+
+# --------------------------------------------------------------------------- progress
+
+_T0 = time.monotonic()
+VERBOSE = {"segments": False}
+
+
+def log(msg: str) -> None:
+    """Progress line with elapsed time, flushed at once so a hang shows where it is."""
+    print(f"[{time.monotonic() - _T0:6.1f}s] {msg}", flush=True)
+
+
+# --------------------------------------------------------------------------- COM helpers
+
+def connect_solidworks():
+    try:
+        import pythoncom  # noqa: F401
+        import win32com.client
+    except ImportError:
+        sys.exit("Error: this script needs pywin32. Run: pip install pywin32")
+    log("Connecting to SolidWorks (this starts it if it isn't running)...")
+    try:
+        app = win32com.client.Dispatch("SldWorks.Application")
+    except Exception as e:  # pragma: no cover - Windows only
+        sys.exit(f"Error: couldn't start or connect to SolidWorks ({e}).")
+    app.Visible = True
+    try:
+        log(f"Connected to SolidWorks {call(app, 'RevisionNumber')}")
+    except Exception:
+        log("Connected to SolidWorks")
+    return app
+
+
+
+def call(obj, name, *args):
+    """Call a SolidWorks API method through pywin32's late binding.
+
+    pywin32 treats a method with no arguments as a property: reading the
+    attribute already calls it, and adding () then fails with
+    "Member not found". This helper handles both cases, and falls back to
+    invoking by name for methods missing from the object's type info.
+    """
+    if not args:
+        attr = getattr(obj, name)
+        return attr() if isinstance(attr, types.MethodType) else attr
+    try:
+        attr = getattr(obj, name)
+        if isinstance(attr, types.MethodType):
+            return attr(*args)
+    except Exception:
+        pass
+    import pythoncom
+    ole = obj._oleobj_
+    result = ole.Invoke(ole.GetIDsOfNames(name), 0, pythoncom.DISPATCH_METHOD, True, *args)
+    return _wrap(result)
+
+
+def _wrap(value):
+    import win32com.client
+    if type(value).__name__ == "PyIDispatch":
+        return win32com.client.Dispatch(value)
+    if isinstance(value, tuple):
+        return tuple(_wrap(v) for v in value)
+    return value
+
+
+def _byref_int():
+    import pythoncom
+    import win32com.client
+    return win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+
+
+def _doubles(values):
+    try:
+        import pythoncom
+        import win32com.client
+    except ImportError:  # tests without pywin32
+        return [float(v) for v in values]
+    return win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, [float(v) for v in values])
+
+
+def open_part(app, path: Path):
+    model = call(app, "GetOpenDocumentByName", str(path))
+    if model is not None:
+        log(f"{path.name} is already open in SolidWorks")
+    else:
+        log(f"Opening {path.name} (if this stalls, look for a dialog in SolidWorks)...")
+        errors, warnings = _byref_int(), _byref_int()
+        model = call(app, "OpenDoc6", str(path), SW_DOC_PART, SW_OPEN_SILENT, "", errors, warnings)
+        if model is None:
+            sys.exit(f"Error: SolidWorks couldn't open {path} (error code {errors.value}).")
+        log("Opened")
+    return model
+
+
+class Xform:
+    """Applies a SolidWorks MathTransform to points and vectors.
+
+    Calling SolidWorks for every point is slow (two COM round trips each, which
+    adds up to minutes on text-heavy sketches). So the transform's 4x3 matrix is
+    read once and applied in Python. The matrix layout is checked against
+    SolidWorks' own math on a test point first; if neither layout matches,
+    every point goes through SolidWorks as before.
+    """
+
+    _TEST = (0.0123, -0.0456, 0.0789)
+
+    def __init__(self, app, transform):
+        self.mu = call(app, "GetMathUtility")
+        self.t = transform
+        self.mode = "com"
+        try:
+            a = [float(v) for v in transform.ArrayData]
+            self.r, self.tr, self.s = [a[0:3], a[3:6], a[6:9]], a[9:12], a[12] or 1.0
+            expected = self._com_point(self._TEST)
+            for mode in ("row", "col"):
+                self.mode = mode
+                if all(abs(x - y) < 1e-12 for x, y in zip(self.point(self._TEST), expected)):
+                    break
+            else:
+                self.mode = "com"
+        except Exception:
+            self.mode = "com"
+
+    def _com_point(self, xyz):
+        p = call(call(self.mu, "CreatePoint", _doubles(xyz)), "MultiplyTransform", self.t)
+        return [float(v) for v in p.ArrayData[:3]]
+
+    def _rotate(self, v):
+        r = self.r
+        if self.mode == "row":   # v . R
+            return [v[0] * r[0][i] + v[1] * r[1][i] + v[2] * r[2][i] for i in range(3)]
+        return [sum(r[i][j] * v[j] for j in range(3)) for i in range(3)]  # R . v
+
+    def point(self, xyz):
+        if self.mode == "com":
+            return self._com_point(xyz)
+        rv = self._rotate(xyz)
+        return [rv[i] * self.s + self.tr[i] for i in range(3)]
+
+    def vector(self, xyz):
+        if self.mode == "com":
+            v = call(call(self.mu, "CreateVector", _doubles(xyz)), "MultiplyTransform", self.t)
+            d = [float(c) for c in v.ArrayData[:3]]
+        else:
+            d = self._rotate(xyz)
+        n = math.sqrt(sum(c * c for c in d)) or 1.0
+        return [c / n for c in d]
+
+
+def _xyz(sketch_point):
+    return [sketch_point.X, sketch_point.Y, sketch_point.Z]
+
+
+# --------------------------------------------------------------------------- readers
+
+def read_sketch(app, feat, report):
+    sketch = call(feat, "GetSpecificFeature2")
+    to_model = Xform(app, call(sketch.ModelToSketchTransform, "Inverse"))
+    out = {
+        "kind": "sketch",
+        "name": feat.Name,
+        "plane": {
+            "origin": to_model.point([0, 0, 0]),
+            "normal": to_model.vector([0, 0, 1]),
+            "xDir": to_model.vector([1, 0, 0]),
+        },
+        "entities": [],
+        "skipped": [],
+    }
+    segments = call(sketch, "GetSketchSegments") or ()
+    log(f"    {len(segments)} sketch segments")
+    for i, seg in enumerate(segments, 1):
+        kind = call(seg, "GetType")
+        if VERBOSE["segments"]:
+            log(f"      segment {i}/{len(segments)} (type {kind})")
+        construction = bool(seg.ConstructionGeometry)
+        try:
+            if kind == SEG_LINE:
+                out["entities"].append({
+                    "type": "line", "construction": construction,
+                    "start": to_model.point(_xyz(call(seg, "GetStartPoint2"))),
+                    "end": to_model.point(_xyz(call(seg, "GetEndPoint2"))),
+                })
+            elif kind == SEG_ARC:
+                center = to_model.point(_xyz(call(seg, "GetCenterPoint2")))
+                radius = float(call(seg, "GetRadius"))
+                if call(seg, "IsCircle"):
+                    out["entities"].append({"type": "circle", "construction": construction,
+                                            "center": center, "radius": radius})
+                else:
+                    out["entities"].append({
+                        "type": "arc", "construction": construction, "center": center, "radius": radius,
+                        "start": to_model.point(_xyz(call(seg, "GetStartPoint2"))),
+                        "end": to_model.point(_xyz(call(seg, "GetEndPoint2"))),
+                        # +1 = counterclockwise about the sketch normal, -1 = clockwise
+                        "ccw": call(seg, "GetRotationDir") == 1,
+                    })
+            else:
+                name = {SEG_ELLIPSE: "ellipse", SEG_SPLINE: "spline", SEG_TEXT: "text",
+                        SEG_PARABOLA: "parabola"}.get(kind, f"segment type {kind}")
+                out["skipped"].append(name)
+        except Exception as e:
+            out["skipped"].append(f"segment type {kind} ({e})")
+    # Free-standing points only: drop points that sit on a segment's end or center.
+    used = []
+    for e in out["entities"]:
+        used += [e[k] for k in ("start", "end", "center") if k in e]
+    for pt in call(sketch, "GetSketchPoints2") or ():
+        at = to_model.point(_xyz(pt))
+        if not any(math.dist(at, u) < 1e-9 for u in used):
+            out["entities"].append({"type": "point", "at": at})
+            used.append(at)
+    if out["skipped"]:
+        report.append(f"Sketch '{feat.Name}': skipped {', '.join(sorted(set(out['skipped'])))}")
+    return out
+
+
+def profile_sketch_name(feat):
+    sub = call(feat, "GetFirstSubFeature")
+    while sub is not None:
+        if call(sub, "GetTypeName2") in ("ProfileFeature", "3DProfileFeature"):
+            return sub.Name
+        sub = call(sub, "GetNextSubFeature")
+    return None
+
+
+def read_extrude(feat, operation, report):
+    d = call(feat, "GetDefinition")
+    # "Extrusion"/"Boss" are always bosses and "Cut" always a cut. Only the
+    # ambiguous "ICE" type asks IsBossFeature (which is False for a base extrude).
+    if call(feat, "GetTypeName2") not in ("Extrusion", "Boss", "Cut"):
+        try:
+            operation = "ADD" if call(d, "IsBossFeature") else "REMOVE"
+        except Exception:
+            pass
+    out = {
+        "kind": "extrude",
+        "name": feat.Name,
+        "swType": call(feat, "GetTypeName2"),
+        "operation": operation,
+        "sketch": profile_sketch_name(feat),
+        "reverse": bool(d.ReverseDirection),
+        "merge": bool(getattr(d, "Merge", True)),
+        "flipSideToCut": bool(getattr(d, "FlipSideToCut", False)) if operation == "REMOVE" else False,
+        "bothDirections": bool(d.BothDirections),
+        "dir1": _extrude_dir(d, True),
+    }
+    if out["bothDirections"]:
+        out["dir2"] = _extrude_dir(d, False)
+    try:
+        if call(d, "IsThinFeature"):
+            report.append(f"'{feat.Name}': thin-feature extrude, rebuilt as a solid extrude")
+    except Exception:
+        pass
+    return out
+
+
+def _extrude_dir(d, forward):
+    code = int(call(d, "GetEndCondition", forward))
+    out = {"end": END_CONDITIONS.get(code, f"UNKNOWN_{code}"), "endCode": code,
+           "depth": float(call(d, "GetDepth", forward))}
+    if call(d, "GetDraftWhileExtruding", forward):
+        out["draftAngle"] = float(call(d, "GetDraftAngle", forward))
+        out["draftOutward"] = bool(call(d, "GetDraftOutward", forward))
+    return out
+
+
+def read_revolve(app, model, feat, operation, report):
+    d = call(feat, "GetDefinition")
+    out = {
+        "kind": "revolve",
+        "name": feat.Name,
+        "operation": operation,
+        "sketch": profile_sketch_name(feat),
+        "type": REVOLVE_TYPES.get(int(d.Type), f"UNKNOWN_{int(d.Type)}"),
+        "angle1": float(call(d, "GetRevolutionAngle", True)),
+        "angle2": float(call(d, "GetRevolutionAngle", False)),
+        "reverse": bool(d.ReverseDirection),
+        "merge": bool(getattr(d, "Merge", True)),
+        "axis": None,
+    }
+    call(d, "AccessSelections", model, None)
+    try:
+        axis = d.Axis
+        try:  # sketch line or centerline
+            sk = call(axis, "GetSketch")
+            to_model = Xform(app, call(sk.ModelToSketchTransform, "Inverse"))
+            out["axis"] = {"type": "sketchLine",
+                           "start": to_model.point(_xyz(call(axis, "GetStartPoint2"))),
+                           "end": to_model.point(_xyz(call(axis, "GetEndPoint2")))}
+        except Exception:
+            report.append(f"'{feat.Name}': revolve axis isn't a sketch line, which stage 1 can't rebuild")
+    finally:
+        call(d, "ReleaseSelectionAccess")
+    return out
+
+
+def read_ref_plane(app, feat):
+    plane = call(feat, "GetSpecificFeature2")
+    xf = Xform(app, plane.Transform)
+    return {"kind": "plane", "name": feat.Name,
+            "origin": xf.point([0, 0, 0]), "normal": xf.vector([0, 0, 1]), "xDir": xf.vector([1, 0, 0])}
+
+
+def mass_properties(model):
+    try:
+        mp = call(model.Extension, "CreateMassProperty")
+        return {"volume": float(mp.Volume), "surfaceArea": float(mp.SurfaceArea),
+                "centerOfMass": [float(c) for c in mp.CenterOfMass]}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def walk_tree(app, model):
+    items, report = [], []
+    seen_sketches = set()
+    index = 0
+    feat = call(model, "FirstFeature")
+    while feat is not None:
+        ftype, name = call(feat, "GetTypeName2"), feat.Name
+        index += 1
+        if ftype not in SILENT_TYPES:
+            log(f"  [{index}] {name} ({ftype})")
+        try:
+            if call(feat, "IsSuppressed"):
+                report.append(f"'{name}': suppressed, skipped")
+            elif ftype in SILENT_TYPES:
+                pass
+            elif ftype == "RefPlane":
+                items.append(read_ref_plane(app, feat))
+            elif ftype in ("ProfileFeature",):
+                if name not in seen_sketches:
+                    items.append(read_sketch(app, feat, report))
+                    seen_sketches.add(name)
+            elif ftype in EXTRUDE_TYPES or ftype in REVOLVE_TYPES_BY_NAME:
+                # The profile sketch is a sub-feature; emit it just before the feature.
+                sub = call(feat, "GetFirstSubFeature")
+                while sub is not None:
+                    if call(sub, "GetTypeName2") == "ProfileFeature" and sub.Name not in seen_sketches:
+                        log(f"    reading its sketch {sub.Name}")
+                        items.append(read_sketch(app, sub, report))
+                        seen_sketches.add(sub.Name)
+                    sub = call(sub, "GetNextSubFeature")
+                if ftype in EXTRUDE_TYPES:
+                    items.append(read_extrude(feat, EXTRUDE_TYPES[ftype], report))
+                else:
+                    items.append(read_revolve(app, model, feat, REVOLVE_TYPES_BY_NAME[ftype], report))
+            else:
+                items.append({"kind": "unsupported", "name": name, "swType": ftype})
+        except Exception as e:
+            items.append({"kind": "unsupported", "name": name, "swType": ftype, "error": str(e)})
+            report.append(f"'{name}' ({ftype}): couldn't read: {e}")
+            if "--debug" in sys.argv:
+                traceback.print_exc()
+        feat = call(feat, "GetNextFeature")
+    return items, report
+
+
+# --------------------------------------------------------------------------- main
+
+def pick_file():
+    import tkinter as tk
+    from tkinter import filedialog
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    chosen = filedialog.askopenfilename(title="Choose a SolidWorks part",
+                                        filetypes=[("SolidWorks parts", "*.sldprt *.SLDPRT")])
+    root.destroy()
+    return Path(chosen) if chosen else None
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description="Save a SolidWorks part's feature tree as JSON.")
+    p.add_argument("file", type=Path, nargs="?", help="SolidWorks part (.sldprt); omit to pick one")
+    p.add_argument("-o", "--output", type=Path, help="Output JSON (default: <part>.features.json)")
+    p.add_argument("--debug", action="store_true", help="Print full errors and every sketch segment")
+    args = p.parse_args(argv)
+    VERBOSE["segments"] = args.debug
+
+    path = args.file or pick_file()
+    if path is None:
+        print("No file selected.")
+        return 2
+    path = path.expanduser().resolve()
+    if not path.is_file():
+        print(f"Error: file not found: {path}", file=sys.stderr)
+        return 2
+
+    app = connect_solidworks()
+    model = open_part(app, path)
+    log(f"Reading feature tree of {path.name}...")
+    items, report = walk_tree(app, model)
+    log("Computing mass properties...")
+
+    data = {
+        "format": "sw-feature-tree",
+        "formatVersion": FORMAT_VERSION,
+        "source": path.name,
+        "extractedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "units": "meters, radians",
+        "massProperties": mass_properties(model),
+        "features": items,
+        "notes": report,
+    }
+    out = args.output or path.with_suffix(".features.json")
+    out.write_text(json.dumps(data, indent=2))
+
+    counts = {}
+    for it in items:
+        counts[it["kind"]] = counts.get(it["kind"], 0) + 1
+    print(f"Wrote {out}")
+    print("  " + ", ".join(f"{v} {k}" for k, v in counts.items()))
+    for line in report:
+        print(f"  note: {line}")
+    unsupported = [f"{i['name']} ({i['swType']})" for i in items if i["kind"] == "unsupported"]
+    if unsupported:
+        print("  not supported yet: " + ", ".join(unsupported))
+    return 0
+
+
+if __name__ == "__main__":
+    code = main()
+    if len(sys.argv) == 1 and sys.stdin and sys.stdin.isatty():
+        input("\nPress Enter to close...")
+    sys.exit(code)

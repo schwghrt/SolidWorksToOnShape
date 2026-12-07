@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 .venv/
 .env
+.pytest_cache/
+*.rebuild-report.txt
+*.onshape-features.json
